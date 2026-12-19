@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101113">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Mac Pad">
+  <title>Mac Remote Pad</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="monitor" viewBox="0 0 24 24">
+      <rect x="2" y="3" width="20" height="14" rx="3"/>
+      <path d="M12 17v4m-5 0h10"/>
+    </symbol>
+    <symbol id="arrow" viewBox="0 0 24 24">
+      <path d="M12 20V4m-7 7 7-7 7 7"/>
+    </symbol>
+  </svg>
+  <main>
+    <form id="login" hidden>
+      <svg class="logo"><use href="#monitor"/></svg>
+      <h1>Mac Remote Pad</h1>
+      <label for="pin">输入 Mac 终端显示的口令</label>
+      <input id="pin" type="password" inputmode="numeric" autocomplete="one-time-code" required>
+      <button class="primary">登录</button>
+    </form>
+
+    <section id="pad" hidden>
+      <nav aria-label="切换 Mac 应用">
+        <button class="app" data-app="Antigravity">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <defs>
+              <linearGradient id="spectrum">
+                <stop stop-color="#56a4ff"/><stop offset=".32" stop-color="#63dbad"/>
+                <stop offset=".58" stop-color="#fcda61"/><stop offset=".8" stop-color="#ff794e"/>
+                <stop offset="1" stop-color="#cc80ff"/>
+              </linearGradient>
+            </defs>
+            <path d="M3 25C11 24 10 7 16 7S21 24 29 25" stroke="url(#spectrum)" stroke-width="5"/>
+          </svg>
+          Antigravity
+        </button>
+        <button class="app" data-app="ChatGPT">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <path id="loop" d="M10.5 15.5V9a7 7 0 0 1 13-2.5L25 9"/>
+            <use href="#loop" transform="rotate(60 16 16)"/>
+            <use href="#loop" transform="rotate(120 16 16)"/>
+            <use href="#loop" transform="rotate(180 16 16)"/>
+            <use href="#loop" transform="rotate(240 16 16)"/>
+            <use href="#loop" transform="rotate(300 16 16)"/>
+          </svg>
+          ChatGPT
+        </button>
+        <button class="app" data-app="Google Chrome">
+          <svg viewBox="0 0 32 32" style="stroke:none" aria-hidden="true">
+            <path fill="#fa6058" d="M3 8.5a15 15 0 0 1 26 0H16L10 19Z"/>
+            <path fill="#f9c548" d="M29 8.5A15 15 0 0 1 16 31l6-12-6-10.5Z"/>
+            <path fill="#4ac484" d="M16 31A15 15 0 0 1 3 8.5L10 20l12-1Z"/>
+            <circle cx="16" cy="16" r="6.7" fill="#498af7" stroke="white"/>
+          </svg>
+          Chrome
+        </button>
+        <button id="more" aria-expanded="false" aria-controls="others" aria-label="其他已打开的应用">
+          <svg viewBox="0 0 24 24"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1" stroke-width="3.6"/></svg>
+        </button>
+        <div id="others" hidden></div>
+      </nav>
+
+      <div id="viewer">
+        <div class="options">
+          <span class="stamp"><svg><use href="#monitor"/></svg><time id="stamp"></time></span>
+          <button id="conversation" aria-haspopup="dialog" aria-controls="conversations" hidden>
+            💬 <span id="conversationTitle">切换对话</span> ▾
+          </button>
+          <button id="viewOnly" aria-pressed="false">仅看<span class="switch"></span></button>
+          <div class="zoom">
+            <button data-zoom="1" aria-pressed="true">1x</button>
+            <button data-zoom="2" aria-pressed="false">2x</button>
+          </div>
+        </div>
+        <div id="canvas">
+          <img id="screen" alt="Mac 主屏幕" draggable="false" hidden>
+          <span id="ripple" hidden></span>
+        </div>
+        <div class="toolbar">
+          <button id="refresh" aria-label="刷新画面">
+            <svg viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6M4 9a8.5 8.5 0 0 1 16 1M20 15a8.5 8.5 0 0 1-16-1"/></svg>
+          </button>
+          <button id="auto" aria-pressed="false" aria-label="每 2.5 秒自动刷新">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>自动
+          </button>
+          <span class="divider"></span>
+          <button data-scroll="up" aria-label="上滚"><svg><use href="#arrow"/></svg></button>
+          <button data-scroll="down" aria-label="下滚"><svg><use href="#arrow"/></svg></button>
+        </div>
+      </div>
+
+      <div class="composer">
+        <textarea id="message" rows="3" placeholder="输入消息或使用语音听写…" aria-label="消息" enterkeyhint="enter"></textarea>
+        <div class="actions">
+          <button id="paste">仅粘贴</button>
+          <button data-key="enter">回车</button>
+          <button data-key="esc">Esc</button>
+          <button class="primary" id="send">发送<svg><use href="#arrow"/></svg></button>
+        </div>
+      </div>
+    </section>
+    <div id="error" role="alert" hidden></div>
+  </main>
+  <dialog id="conversations" aria-labelledby="conversationHeading">
+    <div class="sheet">
+      <header>
+        <h2 id="conversationHeading">切换对话</h2>
+        <button id="closeConversations" aria-label="关闭">×</button>
+      </header>
+      <div id="conversationList"></div>
+    </div>
+  </dialog>
+</body>
+</html>

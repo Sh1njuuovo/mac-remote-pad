@@ -1,0 +1,416 @@
+import io
+import json
+import operator
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+from contextlib import nullcontext
+from http.client import HTTPResponse
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+import server
+
+
+class ServerTests(unittest.TestCase):
+    def test_allowed_ip(self):
+        for address in ("127.0.0.0", "127.255.255.255", "::1", "::ffff:100.64.0.10", "100.64.0.0", "100.127.255.255",
+                        "fd7a:115c:a1e0::", "fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff"):
+            self.assertTrue(server.allowed_ip(address), address)
+        for address in ("126.255.255.255", "128.0.0.0", "::", "192.168.1.2", "100.63.255.255",
+                        "100.128.0.0", "fd7a:115c:a1df::1", "fd7a:115c:a1e1::1"):
+            self.assertFalse(server.allowed_ip(address), address)
+
+    def test_pin_file(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "ROOT", Path(directory)), \
+                patch.dict(os.environ, REMOTE_PAD_PIN=""):
+            pin = server.load_pin()
+            self.assertRegex(pin, r"^[0-9]{6}$")
+            self.assertEqual(server.load_pin(), pin)
+            self.assertEqual((server.ROOT / ".pin").stat().st_mode & 0o777, 0o600)
+            os.environ["REMOTE_PAD_PIN"] = "012345"
+            self.assertEqual(server.load_pin(), "012345")
+
+    def test_normalized_coordinates(self):
+        self.assertEqual(server.screen_point((0.5, 0.25), 1440, 900), (720, 225))
+        self.assertEqual(server.screen_point((1, 1), 1440, 900), (1439, 899))
+        self.assertEqual(server.normalize(-0.1), 0)
+        self.assertEqual(server.normalize(1.1), 1)
+        with self.assertRaises(ValueError):
+            server.normalize(float("nan"))
+
+
+@patch.object(server.Handler, "log_message")
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        self.mac = server.Mac.__new__(server.Mac)
+        self.mac.check_unlocked = Mock()
+        self.mac.position = (0.5, 0.5)
+        self.mac.cg = Mock()
+        self.mac.cf = Mock()
+        self.mac.cg.CGDisplayBounds.return_value = server.Rect(server.Point(), 1440, 900)
+        self.host = SimpleNamespace(pin="012345", token="test-token", mac=self.mac,
+                                    control_lock=threading.Lock())
+
+    def request(self, path, data=None, cookie="session=test-token", ip="127.0.0.1"):
+        method = "GET" if data is None else "POST"
+        body = b"" if data is None else json.dumps(data).encode()
+        headers = (f"{method} {path} HTTP/1.0\r\nCookie: {cookie}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
+        connection = Mock()
+        connection.makefile.return_value = io.BytesIO(headers.encode() + body)
+        output = io.BytesIO()
+        connection.sendall.side_effect = output.write
+        server.Handler(connection, (ip, 1234), self.host)
+        output.seek(0)
+        connection.makefile.return_value = output
+        response = HTTPResponse(connection)
+        self.addCleanup(response.close)
+        response.begin()
+        return response
+
+    def test_access_and_login(self, log):
+        self.assertEqual(self.request("/", ip="192.168.1.1").status, 403)
+        self.assertEqual(self.request("/api/login", {"pin": "012345"}, ip="10.0.0.1").status, 403)
+        self.assertEqual(self.request("/", cookie="").status, 200)
+        self.assertEqual(self.request("/api/screen", cookie="").status, 401)
+        self.assertEqual(self.request("/api/send", {"text": "x"}, cookie="session=bad").status, 401)
+        self.assertEqual(self.request("/api/login", {"pin": "123456"}, cookie="").status, 401)
+        response = self.request("/api/login", {"pin": "012345"}, cookie="", ip="100.64.1.1")
+        self.assertEqual(response.status, 200)
+        self.assertIn("HttpOnly", response.getheader("Set-Cookie"))
+        cookie = response.getheader("Set-Cookie").split(";")[0]
+        self.assertEqual(self.request("/api/key", {"key": "unknown"}, cookie).status, 400)
+        self.assertEqual(self.request("/api/unknown", {}).status, 404)
+
+    @patch("server.run")
+    def test_apps_and_activation(self, run, log):
+        apps = {"apps": ["Finder", "ChatGPT"], "front": "Finder"}
+        run.return_value = json.dumps(apps).encode()
+        self.assertEqual(json.loads(self.request("/api/apps").read()), apps)
+        self.assertEqual(self.request("/api/activate", {"name": "Finder"}).status, 200)
+        self.assertEqual(run.call_args.args[-1], "Finder")
+        self.assertEqual(self.request("/api/activate", {"name": "Google Chrome"}).status, 200)
+        self.assertEqual(self.request("/api/activate", {"name": "unknown"}).status, 400)
+
+    @patch("server.run")
+    def test_screenshot(self, run, log):
+        with patch.object(Path, "read_bytes", return_value=b"jpeg"):
+            response = self.request("/api/screen")
+        self.assertEqual(response.getheader("Content-Type"), "image/jpeg")
+        self.assertEqual(response.read(), b"jpeg")
+        self.assertEqual(run.call_args.args[:-1], ("screencapture", "-x", "-t", "jpg", "-C", "-D", "1"))
+        run.side_effect = subprocess.CalledProcessError(1, "screencapture")
+        response = self.request("/api/screen")
+        self.assertEqual(response.status, 503)
+        self.assertIn("屏幕录制", json.loads(response.read())["error"])
+
+    def test_click_and_scroll(self, log):
+        cg = self.mac.cg
+        self.assertEqual(self.request("/api/scroll", {"direction": "up"}).status, 200)
+        center = cg.CGEventSetLocation.call_args.args[1]
+        self.assertEqual((center.x, center.y), (720, 450))
+        cg.CGEventCreateScrollWheelEvent2.assert_called_once_with(None, 1, 1, 6, 0, 0)
+        self.assertEqual(self.request("/api/click", {"x": -1, "y": 2}).status, 200)
+        events = cg.CGEventCreateMouseEvent.call_args_list[-3:]
+        self.assertEqual([event.args[1] for event in events], [5, 1, 2])
+        point = events[0].args[2]
+        self.assertEqual((point.x, point.y), (0, 899))
+        self.assertEqual(self.request("/api/scroll", {"direction": "down"}).status, 200)
+        target = cg.CGEventSetLocation.call_args.args[1]
+        self.assertEqual((target.x, target.y), (0, 899))
+        cg.CGEventCreateScrollWheelEvent2.assert_called_with(None, 1, 1, -6, 0, 0)
+        cg.CGPreflightPostEventAccess.return_value = False
+        response = self.request("/api/click", {"x": 0, "y": 0})
+        self.assertEqual(response.status, 503)
+        self.assertIn("辅助功能", json.loads(response.read())["error"])
+
+    def setup_chat(self, tree):
+        self.mac.ax = Mock()
+        self.mac.ax.AXUIElementCreateApplication.return_value = "app"
+        self.mac.cf_true = 123
+        self.mac.cf_string = nullcontext
+        self.mac.attribute = lambda element, name: nullcontext(tree[element].get(name))
+        self.mac.ax_text = lambda element, name: tree[element].get(name, "")
+        self.mac.ax_rect = lambda element: tree[element].get("rect")
+        self.mac.cf.CFEqual.side_effect = operator.eq
+        self.mac.cf.CFArrayGetCount.side_effect = len
+        self.mac.cf.CFArrayGetValueAtIndex.side_effect = operator.getitem
+        self.mac.cf.CFBooleanGetValue.side_effect = bool
+        self.mac.cf.CFRetain.side_effect = lambda element: element
+        self.mac.ax.AXUIElementPerformAction.return_value = 0
+
+    def setup_sidebar(self):
+        self.enterContext(patch("server.chat_pid", return_value=42))
+        tree = {
+            "app": {"AXMainWindow": "window"},
+            "window": {"AXChildren": ["internal", "page"]},
+            "internal": {"AXRole": "AXWebArea", "AXURL": "file:///c/internal"},
+            "page": {"AXRole": "AXWebArea", "AXURL": "https://ag/c/chat?project=p1",
+                     "AXChildren": ["home", "general", "loose", "sidebar", "body"]},
+            "home": {"AXRole": "AXLink", "AXURL": "https://ag/", "AXTitle": "Home"},
+            "general": {"AXRole": "AXLink", "AXURL": "https://ag/", "AXTitle": "New Conversation"},
+            "loose": {"AXRole": "AXLink", "AXURL": "https://ag/c/other", "AXTitle": "未分组"},
+            "sidebar": {"AXChildren": ["title", "more", "new", "chat", "duplicate", "projects", "new2"]},
+            "title": {"AXRole": "AXButton", "AXTitle": "DemoProject"},
+            "more": {"AXRole": "AXButton", "AXTitle": "Show 3 More"},
+            "new": {"AXRole": "AXLink", "AXDescription": "New Conversation in Project",
+                    "AXURL": "https://ag/?project=p1"},
+            "chat": {"AXRole": "AXLink", "AXURL": "https://ag/c/chat", "AXDescription": "手机遥控"},
+            "duplicate": {"AXRole": "AXLink", "AXURL": "https://ag/c/chat", "AXTitle": "重复"},
+            "projects": {"AXRole": "AXButton", "AXTitle": "Projects"},
+            "new2": {"AXRole": "AXLink", "AXDescription": "New Conversation in Project",
+                     "AXURL": "https://ag/?project=p2"},
+            "body": {"AXRole": "AXLink", "AXURL": "https://ag/c/body", "AXTitle": "正文链接", "x": 350},
+        }
+        self.setup_chat(tree)
+        self.mac.ax_position = lambda element: server.Point(tree[element].get("x", 20), 100)
+        return tree
+
+    def test_conversations(self, log):
+        tree = self.setup_sidebar()
+        response = self.request("/api/antigravity/conversations")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(response.read()), {
+            "currentId": "chat", "currentProjectId": "p1", "canCreateGeneral": True,
+            "projects": [
+                {"id": None, "name": "默认", "conversations": [{"id": "other", "title": "未分组"}]},
+                {"id": "p1", "name": "DemoProject", "conversations": [{"id": "chat", "title": "手机遥控"}]},
+                {"id": "p2", "name": "p2", "conversations": []},
+            ],
+        })
+        result = json.loads(self.request("/api/conversations?app=Antigravity").read())
+        self.assertEqual(result["currentTitle"], "手机遥控")
+        self.assertEqual([group["canCreate"] for group in result["projects"]], [False, True, True])
+        tree["page"]["AXURL"] = "https://ag/?project=p2"
+        result = json.loads(self.request("/api/antigravity/conversations").read())
+        self.assertIsNone(result["currentId"])
+        self.assertEqual(result["currentProjectId"], "p2")
+
+    @patch("server.time.sleep")
+    def test_conversations_retry(self, sleep, log):
+        tree = self.setup_sidebar()
+        window = tree["app"].pop("AXMainWindow")
+        sleep.side_effect = lambda delay: tree["app"].update(AXFocusedWindow=window)
+        result = json.loads(self.request("/api/antigravity/conversations").read())
+        sleep.assert_called_once_with(0.15)
+        self.assertEqual(result["currentId"], "chat")
+
+    @patch("server.chat_pid", return_value=0)
+    def test_conversations_not_running(self, pid, log):
+        response = self.request("/api/antigravity/conversations")
+        self.assertEqual(json.loads(response.read()), {
+            "currentId": None, "currentProjectId": None, "canCreateGeneral": False, "projects": [],
+        })
+
+    def test_open_conversation_and_new_chats(self, log):
+        self.setup_sidebar()
+        press = self.mac.ax.AXUIElementPerformAction
+        for payload, element in [
+            ({"type": "conversation", "id": "chat"}, "chat"),
+            ({"type": "new", "projectId": "p1"}, "new"),
+            ({"type": "new", "projectId": None}, "general"),
+        ]:
+            with self.subTest(element=element):
+                response = self.request("/api/antigravity/open", payload)
+                self.assertEqual(response.status, 200)
+                press.assert_called_once_with(element, "AXPress")
+                press.reset_mock()
+        response = self.request("/api/antigravity/open", {"type": "conversation", "id": "body"})
+        self.assertEqual(response.status, 404)
+        self.assertIn("未找到", json.loads(response.read())["error"])
+        self.assertEqual(self.request("/api/antigravity/open", {"type": "new"}).status, 400)
+        press.assert_not_called()
+
+    @patch("server.time.sleep")
+    @patch("server.run", return_value=b'["Antigravity", 42]')
+    def test_focus_message_input_before_send(self, run, sleep, log):
+        self.setup_chat({
+            "app": {"AXFocusedWindow": "window"},
+            "window": {"AXChildren": ["lower", "chat"]},
+            "lower": {"AXRole": "AXTextArea", "rect": server.Rect(server.Point(10, 800), 300, 60)},
+            "chat": {"AXRole": "AXTextArea", "AXDescription": "Message input",
+                     "rect": server.Rect(server.Point(200, 600), 500, 80)},
+        })
+        self.mac.position = (0.1, 0.3)
+        actions = Mock()
+        actions.attach_mock(self.mac.cg.CGEventCreateMouseEvent, "mouse")
+        actions.attach_mock(sleep, "sleep")
+        actions.attach_mock(run, "run")
+        self.assertEqual(self.request("/api/send", {"text": "hi"}).status, 200)
+        self.mac.ax.AXUIElementCreateApplication.assert_called_once_with(42)
+        self.mac.ax.AXUIElementSetAttributeValue.assert_called_once_with("app", "AXManualAccessibility", 123)
+        events = self.mac.cg.CGEventCreateMouseEvent.call_args_list
+        self.assertEqual([event.args[1] for event in events], [5, 1, 2])
+        point = events[0].args[2]
+        self.assertEqual((point.x, point.y), (450, 640))
+        self.assertEqual(self.mac.position, (0.1, 0.3))
+        self.assertEqual(actions.mock_calls[3:6], [
+            call.mouse(None, 2, point, 0), call.sleep(0.08), call.run("pbcopy", input=b"hi")
+        ])
+        self.mac.cf.CFRelease.assert_any_call("app")
+
+    @patch("server.time.sleep")
+    @patch("server.run", return_value=b'["Antigravity", 42]')
+    def test_focus_already_in_text_area(self, run, sleep, log):
+        self.setup_chat({"app": {"AXFocusedUIElement": "chat"}, "chat": {"AXRole": "AXTextArea"}})
+        self.assertEqual(self.request("/api/paste", {"text": "hi"}).status, 200)
+        self.mac.cg.CGEventCreateMouseEvent.assert_not_called()
+        sleep.assert_not_called()
+        run.assert_any_call("pbcopy", input=b"hi")
+
+    @patch("server.time.sleep")
+    @patch("server.run", return_value=b'["Antigravity", 42]')
+    def test_missing_input_retries_then_pastes(self, run, sleep, log):
+        self.setup_chat({"app": {}})
+        self.mac.input_center = Mock(return_value=None)
+        self.assertEqual(self.request("/api/paste", {"text": "hi"}).status, 200)
+        self.assertEqual(self.mac.input_center.call_count, 2)
+        sleep.assert_called_once_with(0.15)
+        self.mac.cg.CGEventCreateMouseEvent.assert_not_called()
+        run.assert_any_call("pbcopy", input=b"hi")
+        self.assertIn("key code 9 using command down", run.call_args.args[-1])
+
+    @patch("server.time.sleep")
+    @patch("server.run", return_value=b'["Antigravity", 42]')
+    def test_retry_finds_lowest_visible_text_area(self, run, sleep, log):
+        tree = {
+            "app": {},
+            "main": {"AXChildren": ["top", "lower", "hidden", "small"]},
+            "top": {"AXRole": "AXTextArea", "rect": server.Rect(server.Point(40, 30), 400, 30)},
+            "lower": {"AXRole": "AXTextArea", "rect": server.Rect(server.Point(40, 500), 400, 60)},
+            "hidden": {"AXRole": "AXTextArea", "AXHidden": True, "rect": server.Rect(server.Point(40, 600), 400, 60)},
+            "small": {"AXRole": "AXTextArea", "rect": server.Rect(server.Point(40, 700), 50, 10)},
+        }
+        self.setup_chat(tree)
+        sleep.side_effect = lambda delay: tree["app"].update(AXMainWindow="main")
+        self.assertEqual(self.request("/api/paste", {"text": "hi"}).status, 200)
+        self.assertEqual(sleep.call_args_list, [call(0.15), call(0.08)])
+        point = self.mac.cg.CGEventCreateMouseEvent.call_args.args[2]
+        self.assertEqual((point.x, point.y), (240, 530))
+
+    @patch("server.run", return_value=b'["ChatGPT", 42]')
+    @patch("server.time.sleep")
+    def test_codex_focus(self, sleep, run, log):
+        tree = {
+            "app": {"AXWindows": ["window"]},
+            "window": {"AXChildren": ["search", "chat"]},
+            "search": {"AXRole": "AXTextArea", "rect": server.Rect(server.Point(10, 800), 200, 40)},
+            "chat": {"AXRole": "AXTextArea", "rect": server.Rect(server.Point(300, 600), 713, 40)},
+        }
+        self.setup_chat(tree)
+        self.mac.position = (0.25, 0.75)
+        for path, key in [("send", "AXPlaceholderValue"), ("paste", "AXDescription")]:
+            tree["chat"][key] = "和 Codex 一起工作…"
+            self.assertEqual(self.request("/api/" + path, {"text": "hi"}).status, 200)
+            point = self.mac.cg.CGEventCreateMouseEvent.call_args.args[2]
+            self.assertEqual((point.x, point.y), (656.5, 620))
+            self.assertEqual(self.mac.position, (0.25, 0.75))
+            del tree["chat"][key]
+        self.assertEqual(self.mac.cg.CGEventCreateMouseEvent.call_count, 6)
+        self.assertEqual(sleep.call_args_list, [call(0.08), call(0.2), call(0.08)])
+        self.assertEqual(run.call_args_list.count(call("pbcopy", input=b"hi")), 2)
+        self.assertEqual(self.request("/api/paste", {"text": "hi"}).status, 200)
+        point = self.mac.cg.CGEventCreateMouseEvent.call_args.args[2]
+        self.assertEqual((point.x, point.y), (110, 820))
+
+    def setup_codex(self):
+        self.enterContext(patch("server.chat_pid", return_value=42))
+        tree = {
+            "app": {"AXWindows": ["window"]},
+            "window": {"AXTitle": "手机遥控", "AXChildren": ["page"]},
+            "page": {"AXRole": "AXWebArea", "AXChildren": []},
+        }
+
+        def button(key, title, x=12, width=250, height=32, description=""):
+            tree["page"]["AXChildren"].append(key)
+            tree[key] = {"AXRole": "AXButton", "AXTitle": title, "AXDescription": description,
+                         "rect": server.Rect(server.Point(x, 100), width, height)}
+
+        button("general", "新聊天")
+        button("pinned", "置顶")
+        button("pin", "同名聊天")
+        button("projects", "Projects")
+        button("add", "添加新项目")
+        button("vibe", "DemoProject")
+        button("new", "", 225, 20, description="在 DemoProject 中开始新聊天")
+        button("chat", "手机遥控", height=0)
+        button("pinChat", "置顶聊天", 140, 20)
+        button("archive", "归档聊天", 200, 20)
+        button("more", "展开显示")
+        button("tool", "悬浮图标", 20, 24)
+        button("body", "正文", 350)
+        button("finance", "Finance")
+        button("newFinance", "Start new chat in Finance", 220, 20)
+        button("budget", "预算")
+        button("recent", "Recent")
+        button("same", "同名聊天")
+        button("plugins", "插件")
+        self.setup_chat(tree)
+        return tree
+
+    def test_codex_conversations(self, log):
+        tree = self.setup_codex()
+        result = json.loads(self.request("/api/conversations?app=ChatGPT").read())
+        groups = result["projects"]
+        self.assertEqual(result["app"], "ChatGPT")
+        self.assertTrue(result["canCreateGeneral"])
+        self.assertEqual([group["name"] for group in groups], ["置顶", "DemoProject", "Finance", "最近"])
+        self.assertEqual([group["canCreate"] for group in groups], [False, True, True, False])
+        self.assertEqual([[item["title"] for item in group["conversations"]] for group in groups],
+                         [["同名聊天"], ["手机遥控"], ["预算"], ["同名聊天"]])
+        self.assertEqual(result["currentTitle"], "手机遥控")
+        self.assertEqual(result["currentId"], groups[1]["conversations"][0]["id"])
+        self.assertEqual(result["currentProjectId"], groups[1]["id"])
+        tree["window"]["AXTitle"] = "新聊天"
+        result = json.loads(self.request("/api/conversations?app=ChatGPT").read())
+        self.assertIsNone(result["currentTitle"])
+        self.assertIsNone(result["currentId"])
+
+    def test_codex_open(self, log):
+        self.setup_codex()
+        groups = json.loads(self.request("/api/conversations?app=ChatGPT").read())["projects"]
+        press = self.mac.ax.AXUIElementPerformAction
+        for payload, element in [
+            ({"type": "conversation", "id": groups[1]["conversations"][0]["id"]}, "chat"),
+            ({"type": "conversation", "id": groups[3]["conversations"][0]["id"]}, "same"),
+            ({"type": "new", "projectId": groups[1]["id"]}, "new"),
+            ({"type": "new", "projectId": groups[2]["id"]}, "newFinance"),
+            ({"type": "new", "projectId": None}, "general"),
+        ]:
+            with self.subTest(element=element):
+                response = self.request("/api/conversations/open", {"app": "ChatGPT", **payload})
+                self.assertEqual(response.status, 200)
+                press.assert_called_once_with(element, "AXPress")
+                press.reset_mock()
+        self.assertEqual(self.request("/api/conversations?app=Chrome").status, 400)
+        self.assertEqual(self.request("/api/conversations/open", {"app": "ChatGPT", "type": "new",
+                                                                  "projectId": groups[0]["id"]}).status, 404)
+        press.assert_not_called()
+
+    @patch("server.front_app", return_value=("Google Chrome", 42))
+    @patch("server.time.sleep")
+    @patch("server.run")
+    def test_send_paste_and_keys(self, run, sleep, front_app, log):
+        self.mac.focus_chat = Mock()
+        text = "第一行\n第二行"
+        paste = [call("pbcopy", input=text.encode()),
+                 call("osascript", "-e", 'tell application "System Events" to key code 9 using command down')]
+        enter = call("osascript", "-e", 'tell application "System Events" to key code 36')
+        esc = call("osascript", "-e", 'tell application "System Events" to key code 53')
+        self.assertEqual(self.request("/api/send", {"text": text}).status, 200)
+        self.assertEqual(run.call_args_list, paste + [enter])
+        sleep.assert_called_once_with(0.2)
+        run.reset_mock()
+        self.assertEqual(self.request("/api/paste", {"text": text}).status, 200)
+        self.assertEqual(run.call_args_list, paste)
+        self.assertEqual(front_app.call_count, 2)
+        self.mac.focus_chat.assert_not_called()
+        self.assertEqual(self.request("/api/key", {"key": "enter"}).status, 200)
+        self.assertEqual(self.request("/api/key", {"key": "esc"}).status, 200)
+        self.assertEqual(run.call_args_list[-2:], [enter, esc])
+        run.side_effect = subprocess.CalledProcessError(1, "osascript")
+        self.assertEqual(self.request("/api/key", {"key": "esc"}).status, 503)

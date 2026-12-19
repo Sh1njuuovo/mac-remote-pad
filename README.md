@@ -1,0 +1,169 @@
+<div align="center">
+
+# Mac Remote Pad
+
+**A lightweight, zero-dependency mobile web remote pad for macOS over Tailscale — designed for controlling desktop AI apps (Antigravity, Codex / ChatGPT, Chrome) comfortably from an iPhone.**
+
+[![Platform](https://img.shields.io/badge/macOS-Apple_Silicon_%7C_Intel-111111?logo=apple&logoColor=white)](#prerequisites)
+[![Python](https://img.shields.io/badge/Python-3.11%2B_Stdlib_Only-3776AB?logo=python&logoColor=white)](#quick-start)
+[![Dependencies](https://img.shields.io/badge/Dependencies-Zero-10A37F)](#architecture)
+[![Network](https://img.shields.io/badge/Tailscale-Private_Only-4A90E2)](#security-model)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+
+**English** | [简体中文](./README.zh-CN.md)
+
+</div>
+
+---
+
+## Why Mac Remote Pad?
+
+When you supervise long-running AI agent tasks on a Mac from an iPhone over Tailscale, existing remote tools leave an awkward gap:
+
+| Tool Category | Great At | Pain Points on a 6.1" Phone |
+| :--- | :--- | :--- |
+| **Remote Desktop** (RustDesk, VNC, Moonlight) | Full desktop streaming, unlocking the macOS lock screen, dragging windows. | Shrinking a Mac display into a phone screen makes buttons tiny; iOS soft keyboards cover the bottom chat box; Chinese/Japanese IME and voice dictation often drop or scramble characters. |
+| **SSH / Terminal Apps** (Termius, Blink + tmux) | Crisp native mobile typing for CLI workflows. | Cannot interact with GUI desktop apps like **Antigravity**, **Codex (ChatGPT desktop)**, or **Chrome**. |
+| **Mac Remote Pad** | **Daily GUI AI chat from your phone** — native iOS keyboard/dictation, one-tap app & conversation switching, auto-focus chat input, and low-bandwidth screen snapshots. | Intentionally scoped: keep **RustDesk** (or macOS Screen Sharing) as your companion for unlocking the lock screen and heavy desktop dragging. |
+
+**Mac Remote Pad** is a single-screen, portrait-first dark PWA served directly from your Mac using only the **Python standard library** and native macOS frameworks (`CoreGraphics`, `ApplicationServices` Accessibility, `screencapture`, `pbcopy`, `osascript`).
+
+---
+
+## Key Features
+
+- **One-Tap App Switcher**: Pinned top bar for **Antigravity**, **ChatGPT (Codex)**, and **Google Chrome** (highlights the active frontmost app), plus a `…` menu listing all other running GUI apps.
+- **Native Conversation Switcher & New Chat per Project** *(Antigravity & Codex/ChatGPT)*:
+  - Reads your live sidebar via macOS Accessibility — including conversations scrolled off-screen.
+  - Switch any conversation or open a **New Conversation inside a specific Project** with one tap (`AXPress`) — zero screen zooming or poking tiny sidebar rows.
+- **Hands-Free Chat Input Auto-Focus**:
+  - When **Antigravity** or **Codex (ChatGPT)** is frontmost, tapping **Send** or **Paste** automatically locates and focuses the chat input box before pasting — even right after switching apps or conversations.
+  - Preserves your last tapped scroll target so scrolling chat history never gets hijacked by the input box.
+- **Native iOS Typing & Voice Dictation**:
+  - Fixed bottom multi-line composer (`100dvh` + `visualViewport` keyboard-aware compact layout) works seamlessly with iOS Chinese/English IME, multi-line newlines, and voice dictation.
+  - **Send** (`pbcopy` → `Cmd+V` via physical keycode `9` → `Enter`), **Paste Only**, **Enter**, and **Esc** buttons.
+- **Crisp Low-Bandwidth Screen Viewer**:
+  - On-demand JPEG snapshots (~200–600 KB per refresh, ~14 MB Mac RAM, `0%` idle CPU) with pinch-to-zoom, pan, `1x / 2x` toggle, **View-Only** anti-accidental-tap switch, tap-to-click with ripple feedback, optional `2.5s` auto-refresh (pauses in background), and directional `↑ / ↓` scrolling targeting your last tap location.
+- **Private & Zero-Dependency**:
+  - Zero `pip install`, zero Node/npm build steps, zero external CDNs.
+  - Strictly allows only loopback (`127.0.0.0/8`, `::1`) and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) client IPs; protected by a persistent 6-digit `.pin` and `HttpOnly; SameSite=Strict` session cookie.
+
+---
+
+## Mobile Layout
+
+```text
+┌────────────────────────────────────┐
+│ [Antigravity] [ChatGPT] [Chrome] … │  One-tap GUI app switching
+├────────────────────────────────────┤
+│ [💬 Current Chat ▾]  [ViewOnly][1x]│  Tap to switch chat / + New in Project
+│                                    │
+│       Mac Screen Snapshot          │  Pinch-to-zoom, pan, or tap-to-click
+│     (cursor & tap ripple shown)    │  (auto-refreshes after every action)
+│                                    │
+│        [↻] [Auto]  [ ↑ ] [ ↓ ]     │  Scroll follows your last tap position
+├────────────────────────────────────┤
+│ [ Native iOS Input / Dictation   ] │  Auto-lifts cleanly above iOS keyboard
+│ [Paste] [Enter] [Esc]     [Send ↑] │  Auto-focuses AGY & Codex input box
+└────────────────────────────────────┘
+```
+
+---
+
+## Prerequisites
+
+- **macOS** with Python 3.11+ (tested on macOS Apple Silicon + Python 3.13)
+- **Tailscale** installed and connected on both your Mac and iPhone (or use over localhost for local testing)
+- *(Recommended companion)* **RustDesk** or macOS Screen Sharing for unlocking the Mac if the lock screen engages while you are away
+
+---
+
+## Quick Start
+
+### 1. Clone and Launch on Mac
+
+```bash
+git clone https://github.com/Sh1njuuovo/mac-remote-pad.git
+cd mac-remote-pad
+./start.sh
+```
+
+On first run, `start.sh` generates a 6-digit PIN saved to `.pin` (`chmod 600`) and prints your URLs:
+
+```text
+本机       http://127.0.0.1:8799
+Tailscale  http://100.x.y.z:8799
+PIN        123456
+```
+
+### 2. Grant macOS Permissions (One-Time)
+
+In **System Settings → Privacy & Security**, enable permissions for the terminal app running `start.sh` (e.g., **iTerm** or **Terminal**):
+
+1. **Screen & System Audio Recording** *(required for screen snapshots)* — after enabling, fully quit (`Cmd + Q`) and reopen your terminal app so macOS applies the grant.
+2. **Accessibility** *(required for tap-to-click, scroll, auto-focus, and conversation switching)*.
+3. **Automation → System Events** *(approve the one-time system dialog on your first Send / Paste)*.
+
+### 3. Open on iPhone
+
+1. Turn on **Tailscale** on your iPhone.
+2. Open `http://<your-mac-tailscale-ip>:8799` in **Safari** and sign in with the 6-digit PIN (persists for 30 days even across server restarts).
+3. Tap **Share → Add to Home Screen** in Safari for a full-screen, native-app-like experience.
+
+---
+
+## Configuration
+
+All settings are optional environment variables:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `REMOTE_PAD_HOST` | `0.0.0.0` | Bind address (access is still restricted by the IP allowlist below). |
+| `REMOTE_PAD_PORT` | `8799` | HTTP listening port. |
+| `REMOTE_PAD_PIN` | *(auto-generated `.pin`)* | Custom login PIN overriding the local `.pin` file. |
+
+---
+
+## Security Model
+
+- **Network Allowlist**: Every incoming request is checked against `127.0.0.0/8`, `::1/128`, `100.64.0.0/10` (Tailscale IPv4 CGNAT), and `fd7a:115c:a1e0::/48` (Tailscale IPv6), including IPv4-mapped IPv6 addresses. All other source IPs receive `HTTP 403`.
+- **PIN & Cookie Session**: A random 6-digit PIN is written to `.pin` (`0600`, gitignored). `POST /api/login` verifies the PIN with constant-time comparison and sets an `HttpOnly; SameSite=Strict` cookie valid for 30 days.
+- **macOS Lock Screen Respect**: When macOS is locked, `CGSessionCopyCurrentDictionary` detects the locked state and cleanly refuses screen capture / input with an explicit reminder to unlock first (e.g. via RustDesk).
+
+---
+
+## Architecture
+
+```text
+mac-remote-pad/
+├── server.py            # Python stdlib ThreadingHTTPServer + CoreGraphics / AXUIElement / screencapture
+├── start.sh             # Simple launcher printing loopback/Tailscale URLs and PIN
+├── static/
+│   ├── index.html       # Portrait-first PWA markup + conversation switcher dialog
+│   ├── styles.css       # Dark minimalist mobile UI + visualViewport compact keyboard mode
+│   └── app.js           # Pointer pinch/pan/tap math, API calls, auto-refresh, conversation drawer
+└── tests/
+    └── test_server.py   # 19 stdlib unittest cases covering auth, IP allowlist, coordinates, AX focus & switchers
+```
+
+---
+
+## Tips for Daily Use
+
+- **Display Sleep vs. Lock Screen**: Keep your Mac plugged in (`sleep = 0` on AC power) with the lid open and your terminal running `start.sh`. Your Mac display can safely turn off; if macOS later engages the lock screen, unlock once with RustDesk and switch straight back to Mac Remote Pad.
+- **Data & Battery**: Leave **Auto** refresh off for everyday use — every tap, scroll, app switch, or message send automatically triggers a fresh snapshot (~1 MB per typical check-in). Turn off Tailscale on your iPhone when you're done to save phone battery.
+
+---
+
+## Running Tests
+
+```bash
+python3 -m py_compile server.py
+python3 -m unittest discover -s tests -v
+```
+
+---
+
+## License
+
+[MIT](./LICENSE)
