@@ -42,8 +42,12 @@ When you supervise long-running AI agent tasks on a Mac from an iPhone over Tail
 - **Native iOS Typing & Voice Dictation**:
   - Fixed bottom multi-line composer (`100dvh` + `visualViewport` keyboard-aware compact layout) works seamlessly with iOS Chinese/English IME, multi-line newlines, and voice dictation.
   - **Send** (`pbcopy` → `Cmd+V` via physical keycode `9` → `Enter`), **Paste Only**, **Enter**, and **Esc** buttons.
-- **Crisp Low-Bandwidth Screen Viewer**:
-  - On-demand JPEG snapshots (~200–600 KB per refresh, ~14 MB Mac RAM, `0%` idle CPU) with pinch-to-zoom, pan, `1x / 2x` toggle, **View-Only** anti-accidental-tap switch, tap-to-click with ripple feedback, optional `2.5s` auto-refresh (pauses in background), and directional `↑ / ↓` scrolling targeting your last tap location.
+- **Native Markdown Chat Reader (`Screen | Chat` Toggle)** *(Antigravity & Codex/ChatGPT)*:
+  - Switch to **Chat** mode to read the active conversation as a clean, scrollable native mobile chat stream (Markdown headings, bold, lists, inline code, horizontally scrollable code blocks, copyable text) directly from Antigravity's local transcript or Codex's `state_5.sqlite` + rollout logs — zero zooming or panning.
+  - Polls only a few KB of JSON every `2.5s` (pauses in background), shows a live running indicator while the model is thinking/working, preserves your scroll position when reading earlier replies, and surfaces a **Jump to Bottom** button.
+- **Fast Low-Bandwidth Screen Viewer**:
+  - Automatically downscales & compresses Retina screenshots with macOS native `sips` (default max edge `1440px`, JPEG quality `60`, shrinking `2.3–6.3 MB` Retina captures down to `~150–200 KB`) and decouples screen refreshes from app-list polling for snappy remote response over 4G/5G.
+  - Supports pinch-to-zoom, pan, compact `1x / 2x` toggle, **View-Only** anti-accidental-tap switch, tap-to-click with ripple feedback, optional `2.5s` auto-refresh, and directional `↑ / ↓` scrolling targeting your last tap location.
 - **Private & Zero-Dependency**:
   - Zero `pip install`, zero Node/npm build steps, zero external CDNs.
   - Strictly allows only loopback (`127.0.0.0/8`, `::1`) and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) client IPs; protected by a persistent 6-digit `.pin` and `HttpOnly; SameSite=Strict` session cookie.
@@ -121,6 +125,8 @@ All settings are optional environment variables:
 | `REMOTE_PAD_HOST` | `0.0.0.0` | Bind address (access is still restricted by the IP allowlist below). |
 | `REMOTE_PAD_PORT` | `8799` | HTTP listening port. |
 | `REMOTE_PAD_PIN` | *(auto-generated `.pin`)* | Custom login PIN overriding the local `.pin` file. |
+| `REMOTE_PAD_MAX_PX` | `1440` | Maximum image edge in pixels for `sips` screenshot downscaling. |
+| `REMOTE_PAD_JPEG_QUALITY` | `60` | JPEG quality (`0–100`) passed to `sips` for screenshot compression. |
 
 ---
 
@@ -143,7 +149,7 @@ mac-remote-pad/
 │   ├── styles.css       # Dark minimalist mobile UI + visualViewport compact keyboard mode
 │   └── app.js           # Pointer pinch/pan/tap math, API calls, auto-refresh, conversation drawer
 └── tests/
-    └── test_server.py   # 19 stdlib unittest cases covering auth, IP allowlist, coordinates, AX focus & switchers
+    └── test_server.py   # 22 stdlib unittest cases covering auth, IP allowlist, sips compression, AX focus/switchers & transcripts
 ```
 
 ---

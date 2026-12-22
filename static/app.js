@@ -4,6 +4,9 @@ const pad = $('#pad');
 const login = $('#login');
 const canvas = $('#canvas');
 const screenImage = $('#screen');
+const reader = $('#reader');
+const messages = $('#messages');
+const bottom = $('#bottom');
 const message = $('#message');
 const more = $('#more');
 const others = $('#others');
@@ -43,6 +46,7 @@ async function api(path, data) {
     conversations.close();
     pad.hidden = true;
     login.hidden = false;
+    setReading(false);
     setAuto(false);
     return;
   }
@@ -58,7 +62,7 @@ login.onsubmit = async event => {
     $('#error').hidden = true;
     login.hidden = true;
     pad.hidden = false;
-    refresh();
+    refreshContext();
   } catch (error) {
     showError(error);
   }
@@ -71,19 +75,33 @@ function toggleMenu(open) {
 
 let conversationApp = null;
 let newProjectId = null;
-async function loadApps() {
-  const result = await api('apps');
-  if (!result) return;
-  const { apps, front } = result;
+let appsRequest = 0;
+function selectApp(front) {
   const app = ['Antigravity', 'ChatGPT'].includes(front) ? front : null;
-  if (app !== conversationApp) {
-    conversations.close();
-    conversationApp = app;
-    newProjectId = null;
-    $('.stamp').hidden = !!app;
-    conversation.hidden = !app;
-    $('#conversationTitle').textContent = '切换对话';
-    if (app) loadConversations().catch(showError);
+  if (app === conversationApp) return;
+  conversations.close();
+  conversationApp = app;
+  newProjectId = null;
+  $('.stamp').hidden = !!app;
+  conversation.hidden = !app;
+  $('#views').hidden = !app;
+  $('#conversationTitle').textContent = '切换对话';
+  if (!app) setReading(false);
+  else resetTranscript();
+}
+
+async function loadApps() {
+  const request = ++appsRequest;
+  const result = await api('apps');
+  if (!result || request !== appsRequest || !login.hidden) return;
+  pad.hidden = false;
+  const { apps, front } = result;
+  const previous = conversationApp;
+  const wasReading = reading;
+  selectApp(front);
+  if (previous !== conversationApp) {
+    if (conversationApp) loadConversations().catch(showError);
+    if (wasReading) refresh();
   }
   const names = pinned.map(button => button.dataset.app);
   for (const button of pinned) button.classList.toggle('active', button.dataset.app === front);
@@ -97,6 +115,16 @@ async function loadApps() {
     return button;
   }));
   if (!extra.length) others.textContent = '暂无其他应用';
+}
+
+function refreshLists() {
+  loadApps().catch(showError);
+  if (conversationApp) loadConversations().catch(showError);
+}
+
+function refreshContext() {
+  refreshLists();
+  refresh();
 }
 
 function conversationAction(label, data) {
@@ -165,7 +193,7 @@ conversations.onclick = event => {
 
 more.onclick = () => {
   toggleMenu(others.hidden);
-  if (!others.hidden) loadApps().catch(showError);
+  if (!others.hidden) refreshLists();
 };
 document.addEventListener('click', event => {
   if (!more.contains(event.target)) toggleMenu(false);
@@ -173,10 +201,141 @@ document.addEventListener('click', event => {
   if (app) control('activate', { name: app.dataset.app });
 });
 
+function inline(text) {
+  return text.replace(/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'，。！？、）)]+/g,
+    (match, code, bold, label, url) => {
+      if (code) return '<code>' + code + '</code>';
+      if (bold) return '<strong>' + bold + '</strong>';
+      return '<a target="_blank" rel="noopener noreferrer" href="' + (url || match) + '">' + (label || match) + '</a>';
+    });
+}
+
+function markdown(text) {
+  const lines = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;').split(/\r?\n/);
+  const cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(cell => cell.trim());
+  const row = (line, tag) => '<tr>' + cells(line).map(cell =>
+    '<' + tag + '>' + inline(cell) + '</' + tag + '>').join('') + '</tr>';
+  const blocks = [];
+  let paragraph = [];
+  function flush() {
+    if (paragraph.length) blocks.push('<p>' + paragraph.join('<br>') + '</p>');
+    paragraph = [];
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const heading = line.match(/^(#{1,6})\s+(.+)/);
+    const list = line.match(/^([-*+]|\d+\.)\s+/);
+    if (!line) {
+      flush();
+    } else if (line.startsWith('```')) {
+      flush();
+      const start = i + 1;
+      while (++i < lines.length && !lines[i].trim().startsWith('```')) {}
+      blocks.push('<pre>' + lines.slice(start, i).join('\n') + '</pre>');
+    } else if (heading) {
+      flush();
+      const tag = 'h' + heading[1].length;
+      blocks.push('<' + tag + '>' + inline(heading[2]) + '</' + tag + '>');
+    } else if (list) {
+      flush();
+      const ordered = list[1].endsWith('.');
+      const tag = ordered ? 'ol' : 'ul';
+      const marker = ordered ? /^\s*\d+\.\s+/ : /^\s*[-*+]\s+/;
+      const items = [];
+      while (i < lines.length && marker.test(lines[i])) {
+        items.push('<li>' + inline(lines[i++].replace(marker, '')) + '</li>');
+      }
+      i--;
+      blocks.push('<' + tag + '>' + items.join('') + '</' + tag + '>');
+    } else if (line.includes('|') && lines[i + 1]?.includes('|')
+               && cells(lines[i + 1]).every(cell => /^:?-+:?$/.test(cell))) {
+      flush();
+      const rows = [row(line, 'th')];
+      i++;
+      while (lines[i + 1]?.includes('|')) rows.push(row(lines[++i], 'td'));
+      blocks.push('<div class="table"><table>' + rows.join('') + '</table></div>');
+    } else {
+      paragraph.push(inline(line));
+    }
+  }
+  flush();
+  return blocks.join('');
+}
+
+let reading = false;
+let displayed = [];
+function resetTranscript() {
+  displayed = [];
+  messages.replaceChildren();
+  bottom.hidden = $('#activity').hidden = $('#empty').hidden = true;
+}
+
+function setReading(on) {
+  reading = on;
+  $('#viewer').classList.toggle('reading', on);
+  $('#picture').setAttribute('aria-pressed', !on);
+  $('#chat').setAttribute('aria-pressed', on);
+  $('#refresh').setAttribute('aria-label', on ? '刷新对话' : '刷新画面');
+  reader.hidden = !on;
+  resetTranscript();
+  updateTimer();
+}
+
+function nearBottom() {
+  return reader.scrollHeight - reader.clientHeight - reader.scrollTop < 64;
+}
+reader.onscroll = () => bottom.hidden = nearBottom();
+bottom.onclick = () => reader.scrollTop = reader.scrollHeight;
+
+function renderTranscript({ title, messages: next, running }) {
+  const follow = nearBottom();
+  if (title) $('#conversationTitle').textContent = title;
+  const same = (a, b) => a.role === b.role && a.text === b.text;
+  if (next.length === 60 && displayed.length === 60) {
+    const dropped = displayed.findIndex(item => same(item, next[0]));
+    if (dropped > 0) {
+      const height = messages.children[dropped].offsetTop - messages.firstChild.offsetTop;
+      displayed.splice(0, dropped);
+      for (let i = 0; i < dropped; i++) messages.firstChild.remove();
+      reader.scrollTop -= height;
+    }
+  }
+  let index = 0;
+  while (index < displayed.length && index < next.length && same(displayed[index], next[index])) index++;
+  while (messages.childElementCount > index) messages.lastChild.remove();
+  for (const { role, text } of next.slice(index)) {
+    const article = document.createElement('article');
+    article.className = role;
+    if (role === 'user') article.textContent = text;
+    else article.innerHTML = markdown(text);
+    messages.append(article);
+  }
+  displayed = next;
+  $('#empty').hidden = next.length > 0 || running;
+  $('#activity').hidden = !running;
+  if (follow) reader.scrollTop = reader.scrollHeight;
+  bottom.hidden = nearBottom();
+}
+
+$('#picture').onclick = () => {
+  if (reading) {
+    setReading(false);
+    refresh();
+  }
+};
+$('#chat').onclick = () => {
+  if (!reading) {
+    setReading(true);
+    refresh();
+  }
+};
+
 let busy = false;
 let pending = false;
 let timer;
 async function refresh() {
+  if (document.hidden || !login.hidden) return;
   if (busy) {
     pending = true;
     return;
@@ -184,11 +343,15 @@ async function refresh() {
   busy = true;
   $('#refresh').classList.add('busy');
   try {
-    await loadApps().catch(showError);
-    if (!login.hidden) return;
-    pad.hidden = false;
+    if (reading) {
+      const current = displayed;
+      const result = await api('transcript?app=' + conversationApp);
+      if (result && current === displayed && !document.hidden) renderTranscript(result);
+      return;
+    }
     const blob = await api('screen');
-    if (!blob) return;
+    if (!blob || reading || !login.hidden) return;
+    pad.hidden = false;
     const previous = screenImage.src;
     screenImage.src = URL.createObjectURL(blob);
     if (previous) URL.revokeObjectURL(previous);
@@ -208,30 +371,53 @@ async function refresh() {
   }
 }
 
-function setAuto(on) {
-  $('#auto').setAttribute('aria-pressed', on);
+let autoScreen = false;
+function updateTimer() {
   clearInterval(timer);
-  timer = on ? setInterval(() => {
-    if (!document.hidden && !busy) refresh();
-  }, 2500) : null;
+  if (!document.hidden && (reading || autoScreen)) {
+    timer = setInterval(() => {
+      if (!busy) refresh();
+    }, 2500);
+  }
 }
-$('#auto').onclick = () => setAuto(!timer);
+function setAuto(on) {
+  autoScreen = on;
+  $('#auto').setAttribute('aria-pressed', on);
+  updateTimer();
+}
+$('#auto').onclick = () => setAuto(!autoScreen);
 $('#refresh').onclick = () => refresh();
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !pad.hidden) refresh();
+  updateTimer();
+  if (!document.hidden && login.hidden) refreshContext();
 });
 
 let refreshTimer;
+let listTimer;
 async function control(path, data) {
   try {
     if (!await api(path, data)) return;
     clearTimeout(refreshTimer);
-    const opened = path === 'conversations/open';
-    if (opened && data.app === 'ChatGPT') newProjectId = data.projectId ?? null;
-    refreshTimer = setTimeout(() => {
-      refresh();
-      if (opened && data.app === conversationApp) loadConversations().catch(showError);
-    }, opened ? 450 : 400);
+    if (path === 'activate' || path === 'conversations/open') {
+      clearTimeout(listTimer);
+      if (path === 'activate') {
+        appsRequest++;
+        selectApp(data.name);
+      } else {
+        resetTranscript();
+        if (data.app === 'ChatGPT') newProjectId = data.projectId ?? null;
+      }
+      listTimer = setTimeout(() => {
+        if (document.hidden || !login.hidden) return;
+        if (path === 'activate') refreshContext();
+        else {
+          loadConversations().catch(showError);
+          refresh();
+        }
+      }, 450);
+    } else {
+      refreshTimer = setTimeout(refresh, 400);
+    }
     return true;
   } catch (error) {
     showError(error);
@@ -253,9 +439,7 @@ function draw() {
   left = dx >= 0 ? dx / 2 : clamp(left, dx, 0);
   topOffset = dy >= 0 ? dy / 2 : clamp(topOffset, dy, 0);
   screenImage.style.transform = `translate(${left}px, ${topOffset}px) scale(${scale})`;
-  for (const button of document.querySelectorAll('[data-zoom]')) {
-    button.setAttribute('aria-pressed', zoom === Number(button.dataset.zoom));
-  }
+  $('#zoom').textContent = Number(zoom.toFixed(1)) + 'x';
 }
 new ResizeObserver(draw).observe(canvas);
 
@@ -266,12 +450,10 @@ function transform(from, to, factor) {
   zoom = next;
   draw();
 }
-for (const button of document.querySelectorAll('[data-zoom]')) {
-  button.onclick = () => {
-    const center = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 };
-    transform(center, center, Number(button.dataset.zoom) / zoom);
-  };
-}
+$('#zoom').onclick = () => {
+  const center = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 };
+  transform(center, center, (zoom === 1 ? 2 : 1) / zoom);
+};
 
 let viewOnly = false;
 $('#viewOnly').onclick = () => {
@@ -350,4 +532,4 @@ for (const button of [$('#send'), $('#paste')]) {
   };
 }
 
-refresh();
+refreshContext();

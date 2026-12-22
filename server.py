@@ -7,10 +7,12 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack, closing, contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +25,10 @@ LOOPBACK = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")
 TAILSCALE = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 PINNED = ("Antigravity", "ChatGPT", "Google Chrome")
 CHAT_APPS = ("Antigravity", "ChatGPT")
+AG_BRAIN = Path(os.getenv("REMOTE_PAD_ANTIGRAVITY_BRAIN", Path.home() / ".gemini/antigravity/brain"))
+CODEX_DB = Path(os.getenv("REMOTE_PAD_CODEX_DB", Path.home() / ".codex/state_5.sqlite"))
+INJECTED_TEXT = ("# AGENTS.md instructions", "<environment_context>", "<permissions instructions>",
+                 "<INSTRUCTIONS>", "<app-context>", "<turn_aborted>", "<skill>")
 CODEX_NEW = ("新聊天", "New chat", "New thread")
 CODEX_SECTIONS = {"置顶": "置顶", "Pinned": "置顶", "项目": "项目", "Projects": "项目",
                   "最近": "最近", "Recent": "最近"}
@@ -152,9 +158,17 @@ class Mac:
         if not self.cg.CGPreflightScreenCaptureAccess():
             raise RuntimeError(SCREEN_ERROR)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "screen.jpg"
-            run("screencapture", "-x", "-t", "jpg", "-C", "-D", "1", str(path))
-            data = path.read_bytes()
+            raw = Path(directory) / "screen.jpg"
+            out = Path(directory) / "small.jpg"
+            run("screencapture", "-x", "-t", "jpg", "-C", "-D", "1", str(raw))
+            try:
+                run("sips", "-Z", os.getenv("REMOTE_PAD_MAX_PX", "1440"), "-s", "formatOptions",
+                    os.getenv("REMOTE_PAD_JPEG_QUALITY", "60"), str(raw), "--out", str(out))
+                data = out.read_bytes()
+            except (OSError, subprocess.SubprocessError):
+                data = b""
+            if not data:
+                data = raw.read_bytes()
         if not data:
             raise RuntimeError(SCREEN_ERROR)
         return data
@@ -327,7 +341,7 @@ class Mac:
                 raise RuntimeError("未能打开该对话，请刷新列表后重试。")
         return True
 
-    def read_sidebar(self, window, result, target):
+    def read_sidebar(self, window, result, target, current_only=False):
         projects = {}
         seen = set()
         group = None
@@ -338,11 +352,14 @@ class Mac:
                 role = self.ax_text(element, "AXRole")
                 if role == "AXWebArea" and not have_page:
                     url = urlsplit(self.ax_text(element, "AXURL"))
-                    if url.scheme in ("http", "https"):
+                    match = re.fullmatch(r"/c/([^/]+)/?", url.path)
+                    project_id = parse_qs(url.query).get("project", [None])[0]
+                    if url.scheme in ("http", "https") and (match or project_id):
                         have_page = True
-                        match = re.fullmatch(r"/c/([^/]+)/?", url.path)
                         result["currentId"] = match[1] if match else None
-                        result["currentProjectId"] = parse_qs(url.query).get("project", [None])[0]
+                        result["currentProjectId"] = project_id
+                        if current_only and not match:
+                            return
                 if role not in ("AXLink", "AXButton"):
                     continue
                 point = self.ax_position(element)
@@ -368,6 +385,9 @@ class Mac:
                         group = {"id": None, "name": "默认", "conversations": []}
                         result["projects"].append(group)
                     title = description or self.ax_text(element, "AXTitle") or conv_id
+                    if current_only and conv_id == result["currentId"]:
+                        result["currentTitle"] = title
+                        return
                     group["conversations"].append({"id": conv_id, "title": title})
                     action = ("conversation", conv_id)
                 elif project and description == "New Conversation in Project":
@@ -415,9 +435,11 @@ class Mac:
             buttons.append((button, title, project))
         return buttons
 
-    def read_codex_sidebar(self, window, result, target):
+    def read_codex_sidebar(self, window, result, target, current_only=False):
         title = self.ax_text(window, "AXTitle")
         result["currentTitle"] = None if title in (*CODEX_NEW, "ChatGPT", "") else title
+        if current_only:
+            return
         section = group = None
         with ExitStack() as refs:
             for element, label, project in self.codex_buttons(window, refs):
@@ -449,7 +471,7 @@ class Mac:
                 if action == target:
                     return self.press(element)
 
-    def conversations(self, name="Antigravity", target=None):
+    def conversations(self, name="Antigravity", target=None, current_only=False):
         result = {"currentId": None, "currentProjectId": None, "canCreateGeneral": False, "projects": []}
         pid = chat_pid(name)
         read = self.read_sidebar if name == "Antigravity" else self.read_codex_sidebar
@@ -461,12 +483,36 @@ class Mac:
                     if attempt:
                         time.sleep(0.15)
                     with self.main_window(app) as window:
-                        if window and read(window, result, target):
+                        if window and read(window, result, target, current_only):
                             return True
-                    if result["projects"]:
+                    if current_only or result["projects"]:
                         break
         if target:
             raise LookupError(f"未找到对应的 {name} 对话或新建入口，请刷新列表。")
+        return result
+
+    def transcript(self, name):
+        self.check_unlocked()
+        current = self.conversations(name, current_only=True)
+        title = current.get("currentTitle")
+        result = {"app": name, "title": title, "running": False, "messages": [], "sourceFound": False}
+        if name == "Antigravity":
+            conv_id = current["currentId"]
+            if not conv_id or conv_id in (".", ".."):
+                return result
+            logs = AG_BRAIN / conv_id / ".system_generated/logs"
+            path = logs / "transcript_full.jsonl"
+            if not path.is_file():
+                path = logs / "transcript.jsonl"
+            parse = antigravity_messages
+        else:
+            if not title:
+                return result
+            path = codex_rollout(title)
+            parse = codex_messages
+        if path and path.is_file():
+            messages, running = parse(path)
+            result.update(messages=list(messages), running=running, sourceFound=True)
         return result
 
     def control(self, path, data):
@@ -522,6 +568,96 @@ class Mac:
         else:
             return False
         return True
+
+
+def records(path):
+    with path.open("rb") as stream:
+        for line in stream:
+            if line.strip():
+                try:
+                    yield json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    # The active turn may still be writing its last line.
+                    continue
+
+
+def antigravity_messages(path):
+    messages = deque(maxlen=60)
+    pending = unfinished = False
+    for step in records(path):
+        unfinished = step.get("status", "DONE") != "DONE"
+        kind = step.get("type")
+        if kind == "USER_INPUT" and step.get("source") == "USER_EXPLICIT":
+            content = step.get("content") or ""
+            match = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.S)
+            text = (match[1] if match else content).strip()
+            if text:
+                messages.append({"role": "user", "text": text})
+                pending = True
+        elif kind == "PLANNER_RESPONSE":
+            text = (step.get("content") or "").strip()
+            if text:
+                messages.append({"role": "assistant", "text": text})
+            if text or step.get("tool_calls"):
+                pending = bool(step.get("tool_calls"))
+        elif kind == "TOOL_OUTPUT":
+            pending = True
+    return messages, unfinished or (pending and time.time() - path.stat().st_mtime < 120)
+
+
+def codex_rollout(title):
+    if not CODEX_DB.is_file():
+        return None
+    with closing(sqlite3.connect(CODEX_DB.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+        for column in ("name", "title"):
+            if column in columns:
+                row = db.execute(f"SELECT rollout_path FROM threads WHERE {column} = ? "
+                                 "ORDER BY updated_at DESC LIMIT 1", (title,)).fetchone()
+                if row and row[0]:
+                    return Path(row[0])
+
+
+def codex_messages(path):
+    messages = deque(maxlen=60)
+    running = False
+    previous_source = None
+    for item in records(path):
+        source = item.get("type")
+        payload = item.get("payload", {})
+        kind = payload.get("type")
+        if source == "event_msg":
+            if kind == "task_started":
+                running = True
+                previous_source = None
+            elif kind in ("task_complete", "turn_aborted"):
+                running = False
+            if kind == "user_message":
+                role, text = "user", payload.get("message", "")
+            elif kind == "task_complete":
+                role, text = "assistant", payload.get("last_agent_message") or ""
+            else:
+                continue
+        elif source == "response_item" and kind == "message":
+            role = payload.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            part_type = "input_text" if role == "user" else "output_text"
+            text = "\n".join(part["text"] for part in payload["content"]
+                             if part["type"] == part_type
+                             and not (role == "user" and part["text"].lstrip().startswith(INJECTED_TEXT)))
+        else:
+            continue
+        text = text.strip()
+        if not text or (role == "user" and text.startswith(INJECTED_TEXT)):
+            continue
+        message = {"role": role, "text": text}
+        paired_user = role == "user" and previous_source and previous_source != source
+        if messages and messages[-1] == message and (kind == "task_complete" or paired_user):
+            continue
+        messages.append(message)
+        previous_source = source
+    return messages, running
 
 
 def run(*args, input=None):
@@ -613,10 +749,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/antigravity/conversations":
                 return self.reply(200, self.server.mac.conversations())
             url = urlsplit(self.path)
-            if url.path == "/api/conversations":
+            if url.path in ("/api/conversations", "/api/transcript"):
                 name = parse_qs(url.query).get("app", [None])[0]
                 if name not in CHAT_APPS:
                     return self.reply(400, {"error": "请选择 Antigravity 或 ChatGPT。"})
+                if url.path == "/api/transcript":
+                    return self.reply(200, self.server.mac.transcript(name))
                 result = self.server.mac.conversations(name)
                 result["app"] = name
                 result.setdefault("currentTitle", None)

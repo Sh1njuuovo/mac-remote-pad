@@ -2,6 +2,7 @@ import io
 import json
 import operator
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -98,15 +99,35 @@ class RouteTests(unittest.TestCase):
 
     @patch("server.run")
     def test_screenshot(self, run, log):
-        with patch.object(Path, "read_bytes", return_value=b"jpeg"):
+        def capture(command, *args):
+            Path(args[-1]).write_bytes(b"raw" if command == "screencapture" else b"small")
+
+        run.side_effect = capture
+        with patch.dict(os.environ, {}, clear=True):
             response = self.request("/api/screen")
         self.assertEqual(response.getheader("Content-Type"), "image/jpeg")
-        self.assertEqual(response.read(), b"jpeg")
-        self.assertEqual(run.call_args.args[:-1], ("screencapture", "-x", "-t", "jpg", "-C", "-D", "1"))
+        self.assertEqual(response.read(), b"small")
+        raw, compressed = [item.args for item in run.call_args_list]
+        self.assertEqual(raw[:-1], ("screencapture", "-x", "-t", "jpg", "-C", "-D", "1"))
+        self.assertEqual(compressed[:-1], ("sips", "-Z", "1440", "-s", "formatOptions", "60", raw[-1], "--out"))
+        with patch.dict(os.environ, REMOTE_PAD_MAX_PX="960", REMOTE_PAD_JPEG_QUALITY="45"):
+            self.mac.screenshot()
+        self.assertEqual(run.call_args.args[1:6], ("-Z", "960", "-s", "formatOptions", "45"))
         run.side_effect = subprocess.CalledProcessError(1, "screencapture")
         response = self.request("/api/screen")
         self.assertEqual(response.status, 503)
         self.assertIn("屏幕录制", json.loads(response.read())["error"])
+
+    @patch("server.run")
+    def test_screenshot_fallback(self, run, log):
+        def capture(command, *args):
+            if command == "sips":
+                raise failure
+            Path(args[-1]).write_bytes(b"original")
+
+        run.side_effect = capture
+        for failure in (FileNotFoundError(), subprocess.CalledProcessError(1, "sips")):
+            self.assertEqual(self.request("/api/screen").read(), b"original")
 
     def test_click_and_scroll(self, log):
         cg = self.mac.cg
@@ -169,6 +190,44 @@ class RouteTests(unittest.TestCase):
         self.setup_chat(tree)
         self.mac.ax_position = lambda element: server.Point(tree[element].get("x", 20), 100)
         return tree
+
+    def test_antigravity_transcript(self, log):
+        tree = self.setup_sidebar()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(server, "AG_BRAIN", root))
+        url = "/api/transcript?app=Antigravity"
+        self.assertEqual(self.request(url, cookie="").status, 401)
+        self.assertEqual(self.request("/api/transcript?app=Finder").status, 400)
+        self.assertEqual(json.loads(self.request(url).read()), {
+            "app": "Antigravity", "title": "手机遥控", "running": False, "messages": [], "sourceFound": False,
+        })
+        logs = root / "chat/.system_generated/logs"
+        logs.mkdir(parents=True)
+        user = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "  Hello  ", "status": "DONE"}
+        (logs / "transcript.jsonl").write_text(json.dumps(user))
+        result = json.loads(self.request(url).read())
+        self.assertEqual(result["messages"], [{"role": "user", "text": "Hello"}])
+        self.assertTrue(result["running"])
+        path = logs / "transcript_full.jsonl"
+        steps = [dict(user, source="SYSTEM"), dict(user, content="meta<USER_REQUEST>\n Ask \n</USER_REQUEST>"),
+                 {"type": "PLANNER_RESPONSE", "content": "  "},
+                 {"type": "PLANNER_RESPONSE", "content": " Answer ", "status": "DONE"}]
+        path.write_text("\n".join(map(json.dumps, steps)))
+        self.assertEqual(json.loads(self.request(url).read()), {
+            "app": "Antigravity", "title": "手机遥控", "running": False, "sourceFound": True,
+            "messages": [{"role": "user", "text": "Ask"}, {"role": "assistant", "text": "Answer"}],
+        })
+        for step in (dict(steps[-1], status="IN_PROGRESS"), dict(steps[-1], tool_calls=[{}]),
+                     {"type": "TOOL_OUTPUT", "status": "DONE"}):
+            path.write_text(json.dumps(step))
+            self.assertTrue(server.antigravity_messages(path)[1])
+        os.utime(path, (1, 1))
+        self.assertFalse(server.antigravity_messages(path)[1])
+        path.write_text("\n".join(json.dumps(dict(user, content=str(i))) for i in range(65)))
+        result = json.loads(self.request(url).read())
+        self.assertEqual([item["text"] for item in result["messages"]], [str(i) for i in range(5, 65)])
+        tree["page"]["AXURL"] = "https://ag/"
+        self.assertFalse(json.loads(self.request(url).read())["sourceFound"])
 
     def test_conversations(self, log):
         tree = self.setup_sidebar()
@@ -351,6 +410,57 @@ class RouteTests(unittest.TestCase):
         button("plugins", "插件")
         self.setup_chat(tree)
         return tree
+
+    def test_codex_transcript(self, log):
+        tree = self.setup_codex()
+        tree["window"]["AXTitle"] = "Example"
+        url = "/api/transcript?app=ChatGPT"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "state.sqlite"
+        rollout = root / "session.jsonl"
+        self.enterContext(patch.object(server, "CODEX_DB", database))
+        self.assertFalse(json.loads(self.request(url).read())["sourceFound"])
+        db = sqlite3.connect(database)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE threads (name TEXT, title TEXT, updated_at INTEGER, rollout_path TEXT)")
+            db.executemany("INSERT INTO threads VALUES (?, ?, ?, ?)", [
+                ("Example", "Original", 1, str(root / "old.jsonl")),
+                ("Example", "Original", 2, str(rollout)),
+                (None, "Example", 3, str(root / "other.jsonl")),
+            ])
+        self.assertEqual(server.codex_rollout("Original"), rollout)
+        self.assertFalse(json.loads(self.request(url).read())["sourceFound"])
+
+        def event(kind, **fields):
+            return {"type": "event_msg", "payload": {"type": kind, **fields}}
+
+        def message(role, *parts):
+            kind = "input_text" if role == "user" else "output_text"
+            content = [{"type": kind, "text": text} for text in parts]
+            return {"type": "response_item", "payload": {"type": "message", "role": role, "content": content}}
+
+        items = [event("task_started"), message("user", "# AGENTS.md instructions\nrules", "<environment_context>",
+                 "<permissions instructions>", "<INSTRUCTIONS>", "<app-context>", "<turn_aborted>", "<skill>", "Hi"),
+                 event("user_message", message="Hi"), message("assistant", "First", "Second")]
+        rollout.write_text("\n".join(map(json.dumps, items)))
+        expected = [{"role": "user", "text": "Hi"}, {"role": "assistant", "text": "First\nSecond"}]
+        self.assertEqual(json.loads(self.request(url).read()), {
+            "app": "ChatGPT", "title": "Example", "running": True, "sourceFound": True, "messages": expected,
+        })
+        items.extend([event("task_complete", last_agent_message="First\nSecond"), event("task_started"),
+                      event("user_message", message="Continue"), event("task_complete", last_agent_message="Done")])
+        rollout.write_text("\n".join(map(json.dumps, items)))
+        result = json.loads(self.request(url).read())
+        self.assertFalse(result["running"])
+        self.assertEqual(result["messages"], expected + [
+            {"role": "user", "text": "Continue"}, {"role": "assistant", "text": "Done"}])
+        rollout.write_text("\n".join(map(json.dumps, [event("task_started"), event("turn_aborted")])))
+        self.assertFalse(json.loads(self.request(url).read())["running"])
+        tree["window"]["AXTitle"] = "New chat"
+        self.assertEqual(json.loads(self.request(url).read()), {
+            "app": "ChatGPT", "title": None, "running": False, "messages": [], "sourceFound": False,
+        })
 
     def test_codex_conversations(self, log):
         tree = self.setup_codex()
