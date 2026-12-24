@@ -8,6 +8,9 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Mac Pad">
   <title>Mac Remote Pad</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icon.png">
+  <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="/styles.css">
   <script defer src="/app.js"></script>
 </head>
@@ -20,11 +23,16 @@
     <symbol id="arrow" viewBox="0 0 24 24">
       <path d="M12 20V4m-7 7 7-7 7 7"/>
     </symbol>
+    <symbol id="bubble" viewBox="0 0 24 24">
+      <path d="M7 18l-4 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4v7a4 4 0 0 1-4 4Z"/>
+      <path d="M8 9h8m-8 4h5"/>
+    </symbol>
   </svg>
   <main>
     <form id="login" hidden>
       <svg class="logo"><use href="#monitor"/></svg>
       <h1>Mac Remote Pad</h1>
+      <p>Tailscale 私有通道 · 手机原生操控 Mac</p>
       <label for="pin">输入 Mac 终端显示的口令</label>
       <input id="pin" type="password" inputmode="numeric" autocomplete="one-time-code" required>
       <button class="primary">登录</button>
@@ -75,7 +83,10 @@
         <div class="options">
           <span class="stamp"><svg><use href="#monitor"/></svg><time id="stamp"></time></span>
           <button id="conversation" aria-haspopup="dialog" aria-controls="conversations" hidden>
-            💬 <span id="conversationTitle">切换对话</span> ▾
+            <svg aria-hidden="true"><use href="#bubble"/></svg>
+            <span id="conversationTitle">切换对话</span>
+            <span id="sync" role="img" aria-label="实时同步中" hidden></span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
           <button id="viewOnly" aria-pressed="false">仅看<span class="switch"></span></button>
           <button id="zoom" aria-label="切换缩放倍数">1x</button>
@@ -90,7 +101,11 @@
         </div>
         <div id="reader" hidden>
           <div id="messages"></div>
-          <div id="empty" hidden>暂无对话记录</div>
+          <div id="empty" hidden>
+            <svg aria-hidden="true"><use href="#bubble"/></svg>
+            <strong>暂无对话记录</strong>
+            <span>在下方输入或语音听写，直接发给 Mac</span>
+          </div>
           <div id="activity" role="status" hidden>思考 / 执行中…</div>
         </div>
         <div class="toolbar">
@@ -104,12 +119,12 @@
           <span class="divider"></span>
           <button data-scroll="up" aria-label="上滚"><svg><use href="#arrow"/></svg></button>
           <button data-scroll="down" aria-label="下滚"><svg><use href="#arrow"/></svg></button>
-          <button id="bottom" hidden>↓ 回到底部</button>
+          <button id="bottom" hidden><svg aria-hidden="true"><use href="#arrow"/></svg>回到底部</button>
         </div>
       </div>
 
       <div class="composer">
-        <textarea id="message" rows="3" placeholder="输入消息或使用语音听写…" aria-label="消息" enterkeyhint="enter"></textarea>
+        <textarea id="message" rows="2" placeholder="输入消息或使用语音听写…" aria-label="消息" enterkeyhint="enter"></textarea>
         <div class="actions">
           <button id="paste">仅粘贴</button>
           <button data-key="enter">回车</button>

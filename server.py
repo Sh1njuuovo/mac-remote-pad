@@ -41,6 +41,9 @@ STATIC = {
     "/": ("index.html", "text/html"),
     "/styles.css": ("styles.css", "text/css"),
     "/app.js": ("app.js", "text/javascript"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+    "/icon.png": ("icon.png", "image/png"),
+    "/manifest.json": ("manifest.json", "application/manifest+json"),
 }
 SCREEN_ERROR = "无法截屏，请解锁 Mac 并检查终端的屏幕录制权限。"
 CONTROL_ERROR = "无法控制 Mac，请解锁并检查终端的辅助功能和自动化权限。"
@@ -882,7 +885,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in STATIC:
             filename, mime = STATIC[self.path]
-            return self.reply(200, (ROOT / "static" / filename).read_bytes(), mime + "; charset=utf-8")
+            if mime.startswith("text/"):
+                mime += "; charset=utf-8"
+            return self.reply(200, (ROOT / "static" / filename).read_bytes(), mime)
         url = urlsplit(self.path)
         try:
             if self.path == "/api/apps":

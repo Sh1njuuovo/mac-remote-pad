@@ -12,6 +12,25 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
+<br/>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="./docs/images/chat-mode.png" alt="Native Markdown Chat Reader Mode" width="240" /><br/>
+      <sub><b>Chat Mode</b> — Real-time SSE Markdown stream, live tool status &amp; one-tap code copy</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/images/screen-mode.png" alt="Low-Bandwidth Screen Mode" width="240" /><br/>
+      <sub><b>Screen Mode</b> — Fast/Clear quality toggle, frosted toolbar, pinch-zoom &amp; tap-to-click</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/images/conversation-drawer.png" alt="Conversation & Project Switcher" width="240" /><br/>
+      <sub><b>Project &amp; Chat Switcher</b> — Switch threads or start a new chat per project</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
 
 ---
@@ -43,11 +62,13 @@ When you supervise long-running AI agent tasks on a Mac from an iPhone over Tail
   - Fixed bottom multi-line composer (`100dvh` + `visualViewport` keyboard-aware compact layout) works seamlessly with iOS Chinese/English IME, multi-line newlines, and voice dictation.
   - **Send** (`pbcopy` → `Cmd+V` via physical keycode `9` → `Enter`), **Paste Only**, **Enter**, and **Esc** buttons.
 - **Native Markdown Chat Reader (`Screen | Chat` Toggle)** *(Antigravity & Codex/ChatGPT)*:
-  - Switch to **Chat** mode to read the active conversation as a clean, scrollable native mobile chat stream (Markdown headings, bold, lists, inline code, horizontally scrollable code blocks, copyable text) directly from Antigravity's local transcript or Codex's `state_5.sqlite` + rollout logs — zero zooming or panning.
-  - Uses **Server-Sent Events (`/api/transcript/stream`)** backed by incremental byte-offset log parsing and short-TTL window caching for instant sub-second updates (with automatic polling fallback and zero background drain when hidden), displays live tool-execution status (e.g. reading files, editing code, running commands), preserves your scroll position when reading earlier replies, and surfaces a **Jump to Bottom** button.
+  - Switch to **Chat** mode to read the active conversation as a clean, scrollable native mobile chat stream (Markdown headings, bold, lists, blockquotes, horizontal rules, inline code, horizontally scrollable code blocks with **one-tap Copy** including iOS HTTP fallback) directly from Antigravity's local transcript or Codex's `state_5.sqlite` + rollout logs — zero zooming or panning.
+  - Uses **Server-Sent Events (`/api/transcript/stream`)** backed by incremental byte-offset log parsing and short-TTL window caching for instant sub-second updates (with a live breathing sync indicator, automatic polling fallback, and zero background drain when hidden), displays live tool-execution status (e.g. reading files, editing code, running commands), floats the frosted refresh button unobtrusively at the bottom-right for maximum reading height, and surfaces a **Jump to Bottom** button when scrolled up.
 - **Fast Low-Bandwidth Screen Viewer**:
-  - Automatically downscales & compresses Retina screenshots with macOS native `sips` and offers a one-tap **Clear / Fast** quality toggle in the toolbar (`1440px` / quality `60` vs. `960px` / quality `45`, down to `~60 KB` per frame), served over **HTTP/1.1 Keep-Alive** with **Gzip** compression and **`ETag` / `304 Not Modified`** frame skipping.
+  - Automatically downscales & compresses Retina screenshots with macOS native `sips` and offers a one-tap **Clear / Fast** quality toggle in the frosted toolbar (`1440px` / quality `60` vs. `960px` / quality `45`, down to about `60 KB` per frame), served over **HTTP/1.1 Keep-Alive** with **Gzip** compression and **`ETag` / `304 Not Modified`** frame skipping.
   - Supports pinch-to-zoom, pan, compact `1x / 2x` toggle, **View-Only** anti-accidental-tap switch, tap-to-click with ripple feedback, adaptive auto-refresh (`1s` while changing, backing off to `2.5s` when idle), and directional `↑ / ↓` scrolling targeting your last tap location.
+- **Native-Grade iOS PWA Experience**:
+  - Includes a bespoke dark-obsidian + mint **Home Screen icon** (`icon.svg` + `180×180` `icon.png`) and `manifest.json`, so **Safari → Add to Home Screen** looks and launches like a native dark utility app.
 - **Private & Zero-Dependency**:
   - Zero `pip install`, zero Node/npm build steps, zero external CDNs.
   - Strictly allows only loopback (`127.0.0.0/8`, `::1`) and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) client IPs; protected by a persistent 6-digit `.pin` and `HttpOnly; SameSite=Strict` session cookie.
@@ -142,14 +163,18 @@ All settings are optional environment variables:
 
 ```text
 mac-remote-pad/
-├── server.py            # Python stdlib ThreadingHTTPServer + CoreGraphics / AXUIElement / screencapture
+├── server.py            # Python stdlib HTTP/1.1 server + CoreGraphics / AXUIElement / SSE / screencapture
 ├── start.sh             # Simple launcher printing loopback/Tailscale URLs and PIN
 ├── static/
 │   ├── index.html       # Portrait-first PWA markup + conversation switcher dialog
-│   ├── styles.css       # Dark minimalist mobile UI + visualViewport compact keyboard mode
-│   └── app.js           # Pointer pinch/pan/tap math, API calls, auto-refresh, conversation drawer
+│   ├── styles.css       # Obsidian & mint minimal dark UI + frosted floating toolbar + compact keyboard mode
+│   ├── app.js           # Pinch/pan/tap math, SSE live reader, Markdown + code copy, conversation drawer
+│   ├── icon.svg         # Minimal obsidian & mint vector favicon
+│   ├── icon.png         # 180×180 Apple Touch Icon for iOS Home Screen
+│   └── manifest.json    # Standalone PWA Web App Manifest
+├── docs/images/         # Sanitized high-DPI mobile screenshots
 └── tests/
-    └── test_server.py   # 32 stdlib unittest cases covering HTTP/1.1, Gzip, ETag/304, SSE streams, incremental parsing, AX focus & switchers
+    └── test_server.py   # 35 stdlib unittest cases covering HTTP/1.1, Gzip, ETag/304, SSE streams, PWA assets, AX focus & switchers
 ```
 
 ---

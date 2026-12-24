@@ -150,6 +150,34 @@ class RouteTests(unittest.TestCase):
         response = self.request("/api/transcript/stream?app=Antigravity")
         self.assertEqual(response.read(), b'data: {"running": false}\n\n')
 
+    def test_public_icons(self, log):
+        svg = self.request("/icon.svg", cookie="")
+        self.assertEqual(svg.status, 200)
+        self.assertEqual(svg.getheader("Content-Type"), "image/svg+xml")
+        self.assertIn(b"<svg", svg.read())
+
+        png = self.request("/icon.png", cookie="")
+        self.assertEqual(png.status, 200)
+        self.assertEqual(png.getheader("Content-Type"), "image/png")
+        self.assertEqual(png.read(8), b"\x89PNG\r\n\x1a\n")
+
+    def test_public_manifest(self, log):
+        response = self.request("/manifest.json", cookie="")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "application/manifest+json")
+        manifest = json.loads(response.read())
+        self.assertEqual(manifest["name"], "Mac Remote Pad")
+        self.assertEqual(manifest["short_name"], "Mac Pad")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["background_color"], "#101113")
+        self.assertEqual(manifest["theme_color"], "#101113")
+        self.assertEqual({icon["src"] for icon in manifest["icons"]}, {"/icon.png", "/icon.svg"})
+
+    def test_pwa_ip_restriction(self, log):
+        for path in ("/icon.svg", "/icon.png", "/manifest.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path, cookie="", ip="192.168.1.1").status, 403)
+
     def test_access_and_login(self, log):
         self.assertEqual(self.request("/", ip="192.168.1.1").status, 403)
         self.assertEqual(self.request("/api/login", {"pin": "012345"}, ip="10.0.0.1").status, 403)

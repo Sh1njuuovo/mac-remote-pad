@@ -143,7 +143,6 @@ function renderConversations({ projects, currentId, canCreateGeneral }) {
   conversationList.replaceChildren();
   if (canCreateGeneral) {
     const create = conversationAction('+ 新建对话', { type: 'new', projectId: null });
-    create.className = 'primary';
     conversationList.append(create);
   }
   for (const project of projects) {
@@ -207,7 +206,7 @@ function inline(text) {
   return text.replace(/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'，。！？、）)]+/g,
     (match, code, bold, label, url) => {
       if (code) return '<code>' + code + '</code>';
-      if (bold) return '<strong>' + bold + '</strong>';
+      if (bold) return '<strong>' + inline(bold) + '</strong>';
       return '<a target="_blank" rel="noopener noreferrer" href="' + (url || match) + '">' + (label || match) + '</a>';
     });
 }
@@ -234,7 +233,19 @@ function markdown(text) {
       flush();
       const start = i + 1;
       while (++i < lines.length && !lines[i].trim().startsWith('```')) {}
-      blocks.push('<pre>' + lines.slice(start, i).join('\n') + '</pre>');
+      blocks.push('<div class="codeBlock"><button class="copy">复制</button><pre><code>' +
+        lines.slice(start, i).join('\n') + '</code></pre></div>');
+    } else if (line.startsWith('&gt;')) {
+      flush();
+      const quote = [];
+      while (i < lines.length && /^\s*&gt;/.test(lines[i])) {
+        quote.push(inline(lines[i++].replace(/^\s*&gt; ?/, '')));
+      }
+      i--;
+      blocks.push('<blockquote>' + quote.join('<br>') + '</blockquote>');
+    } else if (line === '---') {
+      flush();
+      blocks.push('<hr>');
     } else if (heading) {
       flush();
       const tag = 'h' + heading[1].length;
@@ -265,6 +276,39 @@ function markdown(text) {
   return blocks.join('');
 }
 
+function copySelection(text) {
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.readOnly = true;
+  field.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+  document.body.append(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    field.setSelectionRange(0, text.length);
+    if (!document.execCommand('copy')) throw new Error('复制失败，请长按代码复制');
+  } finally {
+    field.remove();
+  }
+}
+
+messages.onclick = async event => {
+  const button = event.target.closest('.copy');
+  if (!button) return;
+  const text = button.nextElementSibling.textContent;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text).catch(() => copySelection(text));
+    } else {
+      copySelection(text);
+    }
+    button.textContent = '已复制';
+    setTimeout(() => button.textContent = '复制', 1500);
+  } catch (error) {
+    showError(error);
+  }
+};
+
 let reading = false;
 let displayed = [];
 let transcriptTag;
@@ -272,6 +316,7 @@ let stream;
 function closeStream() {
   stream?.close();
   stream = null;
+  $('#sync').hidden = true;
 }
 
 function startStream() {
@@ -279,6 +324,9 @@ function startStream() {
   closeStream();
   const source = new EventSource('/api/transcript/stream?app=' + conversationApp);
   stream = source;
+  source.onopen = () => {
+    if (source === stream) $('#sync').hidden = false;
+  };
   source.onmessage = event => {
     if (source !== stream) return;
     transcriptTag = null;

@@ -12,6 +12,25 @@
 
 [English](./README.md) | **简体中文**
 
+<br/>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="./docs/images/chat-mode.png" alt="原生 Markdown 对话阅读模式" width="240" /><br/>
+      <sub><b>对话模式</b> — SSE 实时推送、工具执行状态与代码块一键复制</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/images/screen-mode.png" alt="低流量画面操控模式" width="240" /><br/>
+      <sub><b>画面模式</b> — 清晰/流畅档切换、毛玻璃工具栏与点击穿透</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/images/conversation-drawer.png" alt="按项目切换与新建对话" width="240" /><br/>
+      <sub><b>对话切换抽屉</b> — 按 Project 分组瞬切与一键新建对话</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
 
 ---
@@ -43,12 +62,14 @@
   - 底部固定多行输入框，适配 `100dvh`、刘海安全区与 `visualViewport`（弹出软键盘自动收紧上方布局不遮挡），完美支持中文输入法、框内换行与语音转文字。
   - 提供 **发送**（写入剪贴板 → 物理键码 `key code 9` 兼容中文输入法粘贴 → 自动回车）、**仅粘贴**、**回车**、**Esc**。
 - **原生 Markdown「对话阅读模式」（`画面 | 对话` 一键切换）** *(支持 Antigravity 与 Codex / ChatGPT)*：
-  - 切到 **对话** 模式后，直接从 Antigravity 本地日志或 Codex 的 `state_5.sqlite` + rollout 记录读取当前对话，渲染成手机原生暗色聊天流（支持标题、加粗、列表、行内代码、代码块横向滚动、单指丝滑滑动与长按复制，彻底告别翻画面缩放）。
-  - 通过 **SSE 实时推送（`/api/transcript/stream`）** 搭配日志文件增量续读与短时会话缓存，新内容毫秒级推送（断连自动回退定时拉取、切后台自动断开零消耗）；模型思考或调用工具时实时显示当前动作（如读取文件、修改代码、运行命令）；向上翻阅历史回复时不会强行拉回底部，并自动浮出「回到底部」按钮。
+  - 切到 **对话** 模式后，直接从 Antigravity 本地日志或 Codex 的 `state_5.sqlite` + rollout 记录读取当前对话，渲染成手机原生暗色聊天流（支持标题、加粗、列表、引用块、分割线、行内代码、代码块横向滚动与**一键复制**（内置 HTTP 内网兼容回退），彻底告别翻画面缩放）。
+  - 通过 **SSE 实时推送（`/api/transcript/stream`）** 搭配日志文件增量续读与短时会话缓存，新内容毫秒级推送并亮起实时同步绿点（断连自动回退定时拉取、切后台自动断开零消耗）；模型思考或调用工具时实时显示脉冲状态胶囊（如读取文件、修改代码、运行命令）；刷新按钮收纳为右下角毛玻璃悬浮胶囊，多释放一整行阅读空间。
 - **低流量高速截屏预览**：
   - 全面升级 **HTTP/1.1 长连接** + **Gzip 压缩** + **`ETag` / `304` 未变更跳过重传**，大幅降低跨公网 / Tailscale 中转延迟。
-  - 截屏自动调用 macOS 原生 `sips` 缩放压缩，并在底部工具栏提供 **`清晰 / 流畅`** 一键画质切换（`清晰` 档 `1440px` / 质量 `60`，`流畅` 档 `960px` / 质量 `45`，单张可压至约 `60 KB`）。
+  - 截屏自动调用 macOS 原生 `sips` 缩放压缩，并在毛玻璃底部工具栏提供 **`清晰 / 流畅`** 一键画质切换（`清晰` 档 `1440px` / 质量 `60`，`流畅` 档 `960px` / 质量 `45`，单张可压至约 `60 KB`）。
   - 支持双指捏合缩放、单指拖动、紧凑 `1x / 2x` 切换、**仅看**防误触开关、点击屏幕穿透（带涟漪反馈并自动刷新）、自适应自动刷新（画面变动时 `1` 秒一帧、静止时逐步退避到 `2.5` 秒并跳过相同帧），以及作用于最近点击位置的 `↑ / ↓` 定向滚屏。
+- **原生级 iPhone PWA 体验**：
+  - 内置专属暗夜薄荷绿桌面图标（`icon.svg` + `180×180` `icon.png`）与 `manifest.json`，Safari「添加到主屏幕」后拥有完整独立的暗色 App 图标与全屏体验。
 - **严格内网边界**：
   - 仅放行本机回环（`127.0.0.0/8`、`::1`）与 Tailscale 网段（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`），其余来源一律返回 `403`；首次自动生成 6 位数字 `.pin`，`HttpOnly; SameSite=Strict` Cookie 记住登录 30 天。
 
@@ -140,14 +161,18 @@ PIN        123456
 
 ```text
 mac-remote-pad/
-├── server.py            # Python 标准库服务 + CoreGraphics / AXUIElement / screencapture
+├── server.py            # Python 标准库 HTTP/1.1 服务 + CoreGraphics / AXUIElement / SSE / screencapture
 ├── start.sh             # 启动脚本（打印本机与 Tailscale 地址及 PIN）
 ├── static/
 │   ├── index.html       # 手机竖屏 PWA 结构与对话切换抽屉
-│   ├── styles.css       # 深色极简样式 + 键盘弹出紧凑适配
-│   └── app.js           # 缩放平移点击坐标映射、接口调用与抽屉逻辑
+│   ├── styles.css       # 极简暗夜精工风样式 + 毛玻璃悬浮栏 + 键盘弹出紧凑适配
+│   ├── app.js           # 缩放平移点击映射、SSE 实时阅读器、代码块复制与抽屉逻辑
+│   ├── icon.svg         # 极简暗夜薄荷绿矢量图标
+│   ├── icon.png         # 180×180 iOS 主屏幕专用 PNG 图标
+│   └── manifest.json    # PWA 独立全屏启动配置
+├── docs/images/         # 脱敏高清手机端展示截图
 └── tests/
-    └── test_server.py   # 32 项标准库单元测试（HTTP/1.1 长连接、Gzip、ETag/304、SSE 推送、增量解析、自动聚焦与对话切换）
+    └── test_server.py   # 35 项标准库单元测试（HTTP/1.1、Gzip、ETag/304、SSE 推送、PWA 资源、自动聚焦与对话切换）
 ```
 
 ---
