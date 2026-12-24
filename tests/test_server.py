@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import operator
@@ -48,6 +49,8 @@ class ServerTests(unittest.TestCase):
 class RouteTests(unittest.TestCase):
     def setUp(self):
         self.mac = server.Mac.__new__(server.Mac)
+        self.mac.chat_cache = {}
+        self.mac.chat_lock = threading.RLock()
         self.mac.check_unlocked = Mock()
         self.mac.position = (0.5, 0.5)
         self.mac.cg = Mock()
@@ -56,10 +59,11 @@ class RouteTests(unittest.TestCase):
         self.host = SimpleNamespace(pin="012345", token="test-token", mac=self.mac,
                                     control_lock=threading.Lock())
 
-    def request(self, path, data=None, cookie="session=test-token", ip="127.0.0.1"):
+    def request(self, path, data=None, cookie="session=test-token", ip="127.0.0.1", headers=None):
         method = "GET" if data is None else "POST"
         body = b"" if data is None else json.dumps(data).encode()
-        headers = (f"{method} {path} HTTP/1.0\r\nCookie: {cookie}\r\n"
+        extra = "".join(f"{key}: {value}\r\n" for key, value in (headers or {}).items())
+        headers = (f"{method} {path} HTTP/1.1\r\nCookie: {cookie}\r\n{extra}"
                    f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
         connection = Mock()
         connection.makefile.return_value = io.BytesIO(headers.encode() + body)
@@ -72,6 +76,79 @@ class RouteTests(unittest.TestCase):
         self.addCleanup(response.close)
         response.begin()
         return response
+
+    def test_keep_alive(self, log):
+        connection = Mock()
+        request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        connection.makefile.return_value = io.BytesIO(request * 2)
+        output = io.BytesIO()
+        connection.sendall.side_effect = output.write
+        server.Handler(connection, ("127.0.0.1", 1234), self.host)
+        wire = output.getvalue()
+        content = (server.ROOT / "static/index.html").read_bytes()
+        for _ in range(2):
+            headers, body = wire.split(b"\r\n\r\n", 1)
+            self.assertTrue(headers.startswith(b"HTTP/1.1 200 OK\r\n"))
+            self.assertNotIn(b"Connection: close", headers)
+            self.assertIn(f"Content-Length: {len(content)}".encode(), headers.split(b"\r\n"))
+            self.assertEqual(body[:len(content)], content)
+            wire = body[len(content):]
+        self.assertEqual(wire, b"")
+
+    def test_gzip_and_transcript_etag(self, log):
+        headers = {"Accept-Encoding": "br, gzip"}
+        response = self.request("/app.js", headers=headers)
+        self.assertEqual(response.getheader("Content-Encoding"), "gzip")
+        self.assertEqual(response.getheader("Vary"), "Accept-Encoding")
+        content = response.read()
+        self.assertEqual(len(content), int(response.getheader("Content-Length")))
+        self.assertEqual(gzip.decompress(content), self.request("/app.js").read())
+        url = "/api/transcript?app=ChatGPT"
+        result = {"messages": [{"role": "user", "text": "x" * 600}]}
+        self.mac.transcript = Mock(return_value=result)
+        response = self.request(url, headers=headers)
+        self.assertEqual(json.loads(gzip.decompress(response.read())), result)
+        tag = response.getheader("ETag")
+        self.assertRegex(tag, '^"[^"]+"$')
+        headers["If-None-Match"] = tag
+        cached = self.request(url, headers=headers)
+        self.assertEqual((cached.status, cached.read()), (304, b""))
+        self.assertEqual(cached.getheader("ETag"), tag)
+        self.assertNotEqual(self.request(url).getheader("ETag"), tag)
+        result["messages"].clear()
+        changed = self.request(url, headers=headers)
+        self.assertEqual(changed.status, 200)
+        self.assertIsNone(changed.getheader("Content-Encoding"))
+
+    def test_stream_access(self, log):
+        url = "/api/transcript/stream?app=Antigravity"
+        self.assertEqual(self.request(url, cookie="").status, 401)
+        self.assertEqual(self.request(url, ip="192.0.2.1").status, 403)
+        self.assertEqual(self.request("/api/transcript/stream?app=unknown").status, 400)
+        self.mac.check_unlocked.side_effect = RuntimeError("locked")
+        self.assertEqual(self.request(url).status, 503)
+
+    @patch("server.select.select")
+    def test_stream_updates_and_disconnect(self, wait, log):
+        first = {"running": True, "activity": "运行命令"}
+        last = {"running": False, "activity": None}
+        self.mac.transcript = Mock(side_effect=[first, dict(first), last])
+        wait.side_effect = [([], [], []), ([], [], []), ([True], [], [])]
+        with patch("server.time.monotonic", side_effect=[0, 0, 15, 15, 16]):
+            response = self.request("/api/transcript/stream?app=ChatGPT")
+        self.assertEqual(response.getheader("Content-Type"), "text/event-stream")
+        self.assertTrue(response.will_close)
+        self.assertEqual(response.read().decode().split("\n\n"), [
+            "data: " + json.dumps(first, ensure_ascii=False), ": keepalive",
+            "data: " + json.dumps(last), ""])
+        self.assertEqual(wait.call_args.args[-1], 0.45)
+        self.assertEqual(self.mac.transcript.call_args_list, [call("ChatGPT")] * 3)
+
+    @patch("server.select.select", return_value=([], [], []))
+    def test_stream_stops_on_lock(self, wait, log):
+        self.mac.transcript = Mock(side_effect=[{"running": False}, RuntimeError("locked")])
+        response = self.request("/api/transcript/stream?app=Antigravity")
+        self.assertEqual(response.read(), b'data: {"running": false}\n\n')
 
     def test_access_and_login(self, log):
         self.assertEqual(self.request("/", ip="192.168.1.1").status, 403)
@@ -117,6 +194,30 @@ class RouteTests(unittest.TestCase):
         response = self.request("/api/screen")
         self.assertEqual(response.status, 503)
         self.assertIn("屏幕录制", json.loads(response.read())["error"])
+
+    @patch("server.run")
+    def test_screen_quality_and_etag(self, run, log):
+        def capture(command, *args):
+            if command == "sips":
+                Path(args[-1]).write_bytes(args[1].encode() * 300)
+
+        run.side_effect = capture
+        with patch.dict(os.environ, REMOTE_PAD_MAX_PX="1200", REMOTE_PAD_JPEG_QUALITY="55"):
+            url = "/api/screen?quality=fast"
+            response = self.request(url, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(run.call_args.args[1:6], ("-Z", "960", "-s", "formatOptions", "45"))
+            self.assertIsNone(response.getheader("Content-Encoding"))
+            tag = response.getheader("ETag")
+            self.assertRegex(tag, '^"[^"]+"$')
+            headers = {"If-None-Match": tag}
+            cached = self.request(url, headers=headers)
+            self.assertEqual((cached.status, cached.read()), (304, b""))
+            clear = self.request("/api/screen?quality=clear", headers=headers)
+            self.assertEqual(run.call_args.args[1:6], ("-Z", "1200", "-s", "formatOptions", "55"))
+            self.assertEqual(clear.status, 200)
+            self.assertNotEqual(clear.getheader("ETag"), tag)
+        self.assertEqual(self.request("/api/screen?quality=bad").status, 400)
+        self.assertEqual(self.request("/api/screen?quality=").status, 400)
 
     @patch("server.run")
     def test_screenshot_fallback(self, run, log):
@@ -191,6 +292,89 @@ class RouteTests(unittest.TestCase):
         self.mac.ax_position = lambda element: server.Point(tree[element].get("x", 20), 100)
         return tree
 
+    @patch("server.run")
+    @patch("server.time.monotonic", return_value=0)
+    def test_chat_cache(self, now, run, log):
+        self.setup_sidebar()
+        self.mac.read_sidebar = Mock(wraps=self.mac.read_sidebar)
+        for _ in range(2):
+            self.mac.conversations(current_only=True)
+        self.assertEqual(self.mac.read_sidebar.call_count, 1)
+        self.mac.conversations()
+        self.assertEqual(server.chat_pid.call_count, 1)
+        now.return_value = 1.6
+        self.mac.conversations(current_only=True)
+        self.assertEqual(self.mac.read_sidebar.call_count, 3)
+        self.assertEqual(server.chat_pid.call_count, 2)
+        for path, data in [
+            ("/api/activate", {"name": "Antigravity"}),
+            ("/api/conversations/open", {"app": "Antigravity", "type": "conversation", "id": "chat"}),
+        ]:
+            self.assertEqual(self.request(path, data).status, 200)
+            calls = self.mac.read_sidebar.call_count
+            self.mac.conversations(current_only=True)
+            self.assertEqual(self.mac.read_sidebar.call_count, calls + 1)
+        self.assertEqual(server.chat_pid.call_count, 4)
+
+    def test_incremental_transcript(self, log):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "log.jsonl"
+        first = json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Hi"})
+        second = json.dumps({"type": "PLANNER_RESPONSE", "content": "Answer"})
+        path.write_text(first + "\n")
+        with patch("server.json.loads", wraps=json.loads) as parse:
+            original = server.antigravity_messages(path)
+            self.assertEqual(original, server.antigravity_messages(path))
+            self.assertEqual(parse.call_count, 1)
+            with path.open("a") as stream:
+                stream.write(second + "\n")
+            messages, running, _ = server.antigravity_messages(path)
+            self.assertEqual(parse.call_count, 2)
+            self.assertEqual([m["text"] for m in messages], ["Hi", "Answer"])
+            self.assertFalse(running)
+        with path.open("a") as stream:
+            stream.write(first[:12])
+        self.assertEqual(server.antigravity_messages(path)[0], messages)
+        with path.open("a") as stream:
+            stream.write(first[12:] + "\n")
+        self.assertEqual(len(server.antigravity_messages(path)[0]), 3)
+        path.write_text(second + "\n")
+        self.assertEqual(server.antigravity_messages(path)[0], [{"role": "assistant", "text": "Answer"}])
+        replacement = path.with_name("new.jsonl")
+        replacement.write_text(first + "\n")
+        replacement.replace(path)
+        self.assertEqual(server.antigravity_messages(path), original)
+
+    def test_antigravity_activity(self, log):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(server, "AG_BRAIN", root))
+        self.mac.conversations = Mock(return_value={"currentId": "chat"})
+        path = root / "chat/.system_generated/logs/transcript.jsonl"
+        path.parent.mkdir(parents=True)
+        command = {"name": "run_command", "args": {"toolSummary": "运行测试"}}
+        focus = {"name": "update_focus", "args": {"focus": "检查结果"}}
+        for calls, expected in [([command, focus], "检查结果"), ([command], "运行测试"),
+                                ([{"name": "view_file"}], "读取文件"), ([{"name": "search_web"}], "搜索网页")]:
+            with path.open("a") as stream:
+                stream.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": calls}) + "\n")
+            result = json.loads(self.request("/api/transcript?app=Antigravity").read())
+            self.assertEqual(result["activity"], expected)
+        with patch("server.time.time", return_value=path.stat().st_mtime + 121):
+            self.assertEqual(server.antigravity_messages(path)[1:], (False, None))
+
+    def test_codex_activity(self, log):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "session.jsonl"
+        path.write_text('{"type":"event_msg","payload":{"type":"task_started"}}\n')
+        for kind, name, expected in [
+            ("function_call", "exec_command", "运行命令"), ("function_call_output", "", None),
+            ("custom_tool_call", "apply_patch", "修改代码"), ("function_call", "lookup", "调用 lookup"),
+        ]:
+            with path.open("a") as stream:
+                stream.write(json.dumps({"type": "response_item", "payload": {"type": kind, "name": name}}) + "\n")
+            self.assertEqual(server.codex_messages(path)[1:], (True, expected))
+        with path.open("a") as stream:
+            stream.write('{"type":"event_msg","payload":{"type":"task_complete"}}\n')
+        self.assertEqual(server.codex_messages(path)[1:], (False, None))
+
     def test_antigravity_transcript(self, log):
         tree = self.setup_sidebar()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -200,6 +384,7 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.request("/api/transcript?app=Finder").status, 400)
         self.assertEqual(json.loads(self.request(url).read()), {
             "app": "Antigravity", "title": "手机遥控", "running": False, "messages": [], "sourceFound": False,
+            "activity": None,
         })
         logs = root / "chat/.system_generated/logs"
         logs.mkdir(parents=True)
@@ -215,6 +400,7 @@ class RouteTests(unittest.TestCase):
         path.write_text("\n".join(map(json.dumps, steps)))
         self.assertEqual(json.loads(self.request(url).read()), {
             "app": "Antigravity", "title": "手机遥控", "running": False, "sourceFound": True,
+            "activity": None,
             "messages": [{"role": "user", "text": "Ask"}, {"role": "assistant", "text": "Answer"}],
         })
         for step in (dict(steps[-1], status="IN_PROGRESS"), dict(steps[-1], tool_calls=[{}]),
@@ -227,7 +413,8 @@ class RouteTests(unittest.TestCase):
         result = json.loads(self.request(url).read())
         self.assertEqual([item["text"] for item in result["messages"]], [str(i) for i in range(5, 65)])
         tree["page"]["AXURL"] = "https://ag/"
-        self.assertFalse(json.loads(self.request(url).read())["sourceFound"])
+        with patch("server.time.monotonic", return_value=server.time.monotonic() + 2):
+            self.assertFalse(json.loads(self.request(url).read())["sourceFound"])
 
     def test_conversations(self, log):
         tree = self.setup_sidebar()
@@ -447,6 +634,7 @@ class RouteTests(unittest.TestCase):
         expected = [{"role": "user", "text": "Hi"}, {"role": "assistant", "text": "First\nSecond"}]
         self.assertEqual(json.loads(self.request(url).read()), {
             "app": "ChatGPT", "title": "Example", "running": True, "sourceFound": True, "messages": expected,
+            "activity": None,
         })
         items.extend([event("task_complete", last_agent_message="First\nSecond"), event("task_started"),
                       event("user_message", message="Continue"), event("task_complete", last_agent_message="Done")])
@@ -458,8 +646,10 @@ class RouteTests(unittest.TestCase):
         rollout.write_text("\n".join(map(json.dumps, [event("task_started"), event("turn_aborted")])))
         self.assertFalse(json.loads(self.request(url).read())["running"])
         tree["window"]["AXTitle"] = "New chat"
+        self.enterContext(patch("server.time.monotonic", return_value=server.time.monotonic() + 2))
         self.assertEqual(json.loads(self.request(url).read()), {
             "app": "ChatGPT", "title": None, "running": False, "messages": [], "sourceFound": False,
+            "activity": None,
         })
 
     def test_codex_conversations(self, log):

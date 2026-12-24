@@ -1,4 +1,5 @@
 import ctypes as ct
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -6,6 +7,7 @@ import math
 import os
 import re
 import secrets
+import select
 import socket
 import sqlite3
 import subprocess
@@ -14,6 +16,7 @@ import threading
 import time
 from collections import deque
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass, field, replace
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -82,6 +85,8 @@ class Rect(ct.Structure):
 
 class Mac:
     def __init__(self):
+        self.chat_cache = {}
+        self.chat_lock = threading.RLock()
         cg = self.cg = ct.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
         cf = self.cf = ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
         ax = self.ax = ct.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
@@ -153,7 +158,7 @@ class Mac:
             if locked and self.cf.CFBooleanGetValue(locked):
                 raise RuntimeError("请先解锁 Mac。")
 
-    def screenshot(self):
+    def screenshot(self, quality="clear"):
         self.check_unlocked()
         if not self.cg.CGPreflightScreenCaptureAccess():
             raise RuntimeError(SCREEN_ERROR)
@@ -161,9 +166,10 @@ class Mac:
             raw = Path(directory) / "screen.jpg"
             out = Path(directory) / "small.jpg"
             run("screencapture", "-x", "-t", "jpg", "-C", "-D", "1", str(raw))
+            pixels = "960" if quality == "fast" else os.getenv("REMOTE_PAD_MAX_PX", "1440")
+            jpeg = "45" if quality == "fast" else os.getenv("REMOTE_PAD_JPEG_QUALITY", "60")
             try:
-                run("sips", "-Z", os.getenv("REMOTE_PAD_MAX_PX", "1440"), "-s", "formatOptions",
-                    os.getenv("REMOTE_PAD_JPEG_QUALITY", "60"), str(raw), "--out", str(out))
+                run("sips", "-Z", pixels, "-s", "formatOptions", jpeg, str(raw), "--out", str(out))
                 data = out.read_bytes()
             except (OSError, subprocess.SubprocessError):
                 data = b""
@@ -471,9 +477,21 @@ class Mac:
                 if action == target:
                     return self.press(element)
 
+    def cached_chat(self, key, read):
+        with self.chat_lock:
+            if key not in self.chat_cache or time.monotonic() >= self.chat_cache[key][0]:
+                value = read()
+                self.chat_cache[key] = (time.monotonic() + 1.5, value)
+            return self.chat_cache[key][1]
+
     def conversations(self, name="Antigravity", target=None, current_only=False):
+        if current_only:
+            return self.cached_chat(("current", name), lambda: self.read_conversations(name, None, True))
+        return self.read_conversations(name, target, False)
+
+    def read_conversations(self, name, target, current_only):
         result = {"currentId": None, "currentProjectId": None, "canCreateGeneral": False, "projects": []}
-        pid = chat_pid(name)
+        pid = self.cached_chat(("pid", name), lambda: chat_pid(name))
         read = self.read_sidebar if name == "Antigravity" else self.read_codex_sidebar
         if pid:
             with self.chat_application(pid, name) as app:
@@ -495,7 +513,8 @@ class Mac:
         self.check_unlocked()
         current = self.conversations(name, current_only=True)
         title = current.get("currentTitle")
-        result = {"app": name, "title": title, "running": False, "messages": [], "sourceFound": False}
+        result = {"app": name, "title": title, "running": False, "activity": None,
+                  "messages": [], "sourceFound": False}
         if name == "Antigravity":
             conv_id = current["currentId"]
             if not conv_id or conv_id in (".", ".."):
@@ -511,8 +530,8 @@ class Mac:
             path = codex_rollout(title)
             parse = codex_messages
         if path and path.is_file():
-            messages, running = parse(path)
-            result.update(messages=list(messages), running=running, sourceFound=True)
+            messages, running, activity = parse(path)
+            result.update(messages=messages, running=running, activity=activity, sourceFound=True)
         return result
 
     def control(self, path, data):
@@ -570,39 +589,105 @@ class Mac:
         return True
 
 
-def records(path):
-    with path.open("rb") as stream:
-        for line in stream:
-            if line.strip():
+@dataclass
+class TranscriptState:
+    messages: deque = field(default_factory=lambda: deque(maxlen=60))
+    running: bool = False
+    pending: bool = False
+    activity: str | None = None
+    previous_source: str | None = None
+
+
+class TranscriptLog:
+    def __init__(self, parse):
+        self.parse = parse
+        self.lock = threading.Lock()
+        self.path = None
+
+    def __call__(self, path):
+        with self.lock:
+            stat = path.stat()
+            signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if path != self.path or signature != self.signature:
+                self.read(path, signature)
+            state = self.latest
+            running = state.running or (state.pending and time.time() - stat.st_mtime < 120)
+            return list(state.messages), running, state.activity if running else None
+
+    def read(self, path, signature):
+        offset = 0
+        state = TranscriptState()
+        if path == self.path and signature[0] == self.signature[0] and signature[2] > self.signature[2]:
+            offset = self.offset
+            state = replace(self.complete, messages=self.complete.messages.copy())
+        latest = state
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            while offset < signature[2]:
+                line = stream.readline(signature[2] - offset)
+                if not line:
+                    break
+                if line.endswith(b"\n"):
+                    offset += len(line)
+                else:
+                    # Show a valid final record, but re-read it when the writer appends.
+                    latest = replace(state, messages=state.messages.copy())
                 try:
-                    yield json.loads(line)
+                    item = json.loads(line)
                 except (json.JSONDecodeError, UnicodeDecodeError):
-                    # The active turn may still be writing its last line.
-                    continue
+                    item = None
+                if item:
+                    self.parse(latest, item)
+                if latest is not state:
+                    break
+        self.path, self.signature, self.offset = path, signature, offset
+        self.complete, self.latest = state, latest
 
 
-def antigravity_messages(path):
-    messages = deque(maxlen=60)
-    pending = unfinished = False
-    for step in records(path):
-        unfinished = step.get("status", "DONE") != "DONE"
-        kind = step.get("type")
-        if kind == "USER_INPUT" and step.get("source") == "USER_EXPLICIT":
-            content = step.get("content") or ""
-            match = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.S)
-            text = (match[1] if match else content).strip()
-            if text:
-                messages.append({"role": "user", "text": text})
-                pending = True
-        elif kind == "PLANNER_RESPONSE":
-            text = (step.get("content") or "").strip()
-            if text:
-                messages.append({"role": "assistant", "text": text})
-            if text or step.get("tool_calls"):
-                pending = bool(step.get("tool_calls"))
-        elif kind == "TOOL_OUTPUT":
-            pending = True
-    return messages, unfinished or (pending and time.time() - path.stat().st_mtime < 120)
+TOOL_LABELS = {
+    "view_file": "读取文件", "read_file": "读取文件", "view_file_outline": "读取文件",
+    "write_file": "修改代码", "edit_file": "修改代码", "write_to_file": "修改代码",
+    "replace_file_content": "修改代码", "multi_replace_file_content": "修改代码", "apply_patch": "修改代码",
+    "run_command": "运行命令", "exec": "运行命令", "exec_command": "运行命令", "shell_command": "运行命令",
+    "search_web": "搜索网页", "web_search": "搜索网页", "invoke_subagent": "启动子任务",
+    "wait_agent": "等待子任务", "wait_for_subagent": "等待子任务", "wait_for_subagents": "等待子任务",
+}
+
+
+def tool_activity(calls):
+    for name, key in (("update_focus", "focus"), ("run_command", "toolSummary")):
+        for call in calls:
+            if call.get("name") == name:
+                text = (call.get("args") or {}).get(key)
+                if text:
+                    return " ".join(text.split())[:80]
+    name = calls[-1].get("name")
+    return TOOL_LABELS.get(name, f"调用 {name}" if name else None)
+
+
+@TranscriptLog
+def antigravity_messages(state, step):
+    state.running = step.get("status", "DONE") != "DONE"
+    kind = step.get("type")
+    if kind == "USER_INPUT" and step.get("source") == "USER_EXPLICIT":
+        content = step.get("content") or ""
+        match = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.S)
+        text = (match[1] if match else content).strip()
+        if text:
+            state.messages.append({"role": "user", "text": text})
+            state.pending = True
+            state.activity = None
+    elif kind == "PLANNER_RESPONSE":
+        text = (step.get("content") or "").strip()
+        if text:
+            state.messages.append({"role": "assistant", "text": text})
+        calls = step.get("tool_calls")
+        if text or calls:
+            state.pending = bool(calls)
+            state.activity = tool_activity(calls) if calls else None
+    elif kind == "TOOL_OUTPUT":
+        state.pending = True
+        state.activity = None
 
 
 def codex_rollout(title):
@@ -618,46 +703,50 @@ def codex_rollout(title):
                     return Path(row[0])
 
 
-def codex_messages(path):
-    messages = deque(maxlen=60)
-    running = False
-    previous_source = None
-    for item in records(path):
-        source = item.get("type")
-        payload = item.get("payload", {})
-        kind = payload.get("type")
-        if source == "event_msg":
-            if kind == "task_started":
-                running = True
-                previous_source = None
-            elif kind in ("task_complete", "turn_aborted"):
-                running = False
-            if kind == "user_message":
-                role, text = "user", payload.get("message", "")
-            elif kind == "task_complete":
-                role, text = "assistant", payload.get("last_agent_message") or ""
-            else:
-                continue
-        elif source == "response_item" and kind == "message":
-            role = payload.get("role")
-            if role not in ("user", "assistant"):
-                continue
-            part_type = "input_text" if role == "user" else "output_text"
-            text = "\n".join(part["text"] for part in payload["content"]
-                             if part["type"] == part_type
-                             and not (role == "user" and part["text"].lstrip().startswith(INJECTED_TEXT)))
+@TranscriptLog
+def codex_messages(state, item):
+    source = item.get("type")
+    payload = item.get("payload", {})
+    kind = payload.get("type")
+    if source == "event_msg":
+        if kind == "task_started":
+            state.running = True
+            state.previous_source = None
+            state.activity = None
+        elif kind in ("task_complete", "turn_aborted"):
+            state.running = False
+            state.activity = None
+        if kind == "user_message":
+            role, text = "user", payload.get("message", "")
+        elif kind == "task_complete":
+            role, text = "assistant", payload.get("last_agent_message") or ""
         else:
-            continue
-        text = text.strip()
-        if not text or (role == "user" and text.startswith(INJECTED_TEXT)):
-            continue
-        message = {"role": role, "text": text}
-        paired_user = role == "user" and previous_source and previous_source != source
-        if messages and messages[-1] == message and (kind == "task_complete" or paired_user):
-            continue
-        messages.append(message)
-        previous_source = source
-    return messages, running
+            return
+    elif source == "response_item" and kind in ("function_call", "custom_tool_call"):
+        state.activity = tool_activity([payload])
+        return
+    elif source == "response_item" and kind in ("function_call_output", "custom_tool_call_output"):
+        state.activity = None
+        return
+    elif source == "response_item" and kind == "message":
+        role = payload.get("role")
+        if role not in ("user", "assistant"):
+            return
+        part_type = "input_text" if role == "user" else "output_text"
+        text = "\n".join(part["text"] for part in payload["content"]
+                         if part["type"] == part_type
+                         and not (role == "user" and part["text"].lstrip().startswith(INJECTED_TEXT)))
+    else:
+        return
+    text = text.strip()
+    if not text or (role == "user" and text.startswith(INJECTED_TEXT)):
+        return
+    message = {"role": role, "text": text}
+    paired_user = role == "user" and state.previous_source and state.previous_source != source
+    if state.messages and state.messages[-1] == message and (kind == "task_complete" or paired_user):
+        return
+    state.messages.append(message)
+    state.previous_source = source
 
 
 def run(*args, input=None):
@@ -713,48 +802,101 @@ class RemotePad(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body, mime="application/json", cookie=None):
+    protocol_version = "HTTP/1.1"
+
+    def reply(self, status, body, mime="application/json", cookie=None, conditional=False):
         if isinstance(body, dict):
             body = json.dumps(body, ensure_ascii=False).encode()
+        vary = len(body) > 512 and mime.startswith(("text/", "application/json"))
+        compressed = vary and any(
+            re.fullmatch(r"\s*gzip\s*(?:;\s*q\s*=\s*(?!0(?:\.0*)?\s*$)[\d.]+)?\s*", part, re.I)
+            for part in self.headers.get("Accept-Encoding", "").split(",")
+        )
+        if compressed:
+            body = gzip.compress(body, compresslevel=1, mtime=0)
+        if conditional:
+            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+            if any(tag.strip().removeprefix("W/") in (etag, "*")
+                   for tag in self.headers.get("If-None-Match", "").split(",")):
+                status = 304
         self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
+        if conditional:
+            self.send_header("ETag", etag)
+        if vary:
+            self.send_header("Vary", "Accept-Encoding")
+        if status != 304:
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
-        self.wfile.write(body)
+        if status != 304:
+            self.wfile.write(body)
 
     def parse_request(self):
         if not super().parse_request():
             return False
         if not allowed_ip(self.client_address[0]):
+            self.close_connection = True
             self.reply(403, {"error": "此地址无权访问。"})
             return False
         if self.path in STATIC or self.path == "/api/login":
             return True
         session = SimpleCookie(self.headers.get("Cookie", "")).get("session")
         if not session or not secrets.compare_digest(session.value.encode(), self.server.token.encode()):
+            self.close_connection = True
             self.reply(401, {"error": "请先登录。"})
             return False
         return True
+
+    def stream_transcript(self, name):
+        self.close_connection = True
+        current = self.server.mac.transcript(name)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        previous = None
+        heartbeat = time.monotonic() + 15
+        try:
+            self.end_headers()
+            while True:
+                if current != previous:
+                    data = json.dumps(current, ensure_ascii=False).encode()
+                    self.wfile.write(b"data: " + data + b"\n\n")
+                    previous = current
+                if time.monotonic() >= heartbeat:
+                    self.wfile.write(b": keepalive\n\n")
+                    heartbeat = time.monotonic() + 15
+                if select.select([self.connection], [], [], 0.45)[0]:
+                    return
+                current = self.server.mac.transcript(name)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            return
 
     def do_GET(self):
         if self.path in STATIC:
             filename, mime = STATIC[self.path]
             return self.reply(200, (ROOT / "static" / filename).read_bytes(), mime + "; charset=utf-8")
+        url = urlsplit(self.path)
         try:
             if self.path == "/api/apps":
                 return self.reply(200, apps())
             if self.path == "/api/antigravity/conversations":
                 return self.reply(200, self.server.mac.conversations())
-            url = urlsplit(self.path)
-            if url.path in ("/api/conversations", "/api/transcript"):
+            if url.path in ("/api/conversations", "/api/transcript", "/api/transcript/stream"):
                 name = parse_qs(url.query).get("app", [None])[0]
                 if name not in CHAT_APPS:
                     return self.reply(400, {"error": "请选择 Antigravity 或 ChatGPT。"})
                 if url.path == "/api/transcript":
-                    return self.reply(200, self.server.mac.transcript(name))
+                    return self.reply(200, self.server.mac.transcript(name), conditional=True)
+                if url.path == "/api/transcript/stream":
+                    return self.stream_transcript(name)
                 result = self.server.mac.conversations(name)
                 result["app"] = name
                 result.setdefault("currentTitle", None)
@@ -765,12 +907,15 @@ class Handler(BaseHTTPRequestHandler):
                             if item["id"] == result["currentId"]:
                                 result["currentTitle"] = item["title"]
                 return self.reply(200, result)
-            if self.path == "/api/screen":
-                return self.reply(200, self.server.mac.screenshot(), "image/jpeg")
+            if url.path == "/api/screen":
+                quality = parse_qs(url.query, keep_blank_values=True).get("quality", ["clear"])
+                if quality not in (["fast"], ["clear"]):
+                    return self.reply(400, {"error": "画质参数有误。"})
+                return self.reply(200, self.server.mac.screenshot(quality[0]), "image/jpeg", conditional=True)
         except RuntimeError as error:
             return self.reply(503, {"error": str(error)})
         except (OSError, subprocess.SubprocessError):
-            message = SCREEN_ERROR if self.path == "/api/screen" else "无法获取应用列表，请先解锁 Mac。"
+            message = SCREEN_ERROR if url.path == "/api/screen" else "无法获取应用列表，请先解锁 Mac。"
             return self.reply(503, {"error": message})
         self.reply(404, {"error": "路径不存在。"})
 
@@ -789,9 +934,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True}, cookie=cookie)
             with self.server.control_lock:
                 handled = self.server.mac.control(self.path, data)
+                if handled and self.path in ("/api/activate", "/api/conversations/open", "/api/antigravity/open"):
+                    with self.server.mac.chat_lock:
+                        self.server.mac.chat_cache.clear()
             if not handled:
                 return self.reply(404, {"error": "路径不存在。"})
         except (ValueError, KeyError, TypeError):
+            self.close_connection = True
             return self.reply(400, {"error": "请求参数有误。"})
         except LookupError as error:
             return self.reply(404, {"error": str(error)})

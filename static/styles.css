@@ -197,14 +197,21 @@ nav .active { border-color: #61c5a1; color: var(--mint); background: #1b332d; }
   box-shadow: 0 4px 12px #0006;
   margin: 8px 0 14px;
 }
-.toolbar button { background: transparent; border-radius: 22px; min-width: 48px; font-size: 14px; }
+.toolbar button {
+  background: transparent;
+  border-radius: 22px;
+  min-width: 48px;
+  padding: 0 8px;
+  font-size: 14px;
+  white-space: nowrap;
+}
 .divider { width: 1px; height: 20px; background: #46484d; margin: 0 3px; }
 #auto[aria-pressed=true] { background: #24433a; color: var(--mint); }
 [data-scroll=down] svg { transform: rotate(180deg); }
 @keyframes spin { to { transform: rotate(360deg); } }
 #refresh.busy svg { animation: spin 1s linear infinite; }
 #viewer.reading { background: #131517; }
-.reading :is(#canvas, #viewOnly, #zoom, #auto, .divider, [data-scroll]) { display: none; }
+.reading :is(#canvas, #viewOnly, #zoom, #auto, #quality, .divider, [data-scroll]) { display: none; }
 .reading .toolbar { margin: 4px 0 8px; padding: 1px; }
 .reading .toolbar button { min-height: 36px; }
 #bottom { color: var(--mint); }

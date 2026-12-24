@@ -36,8 +36,9 @@ function showError(error) {
   errorTimer = setTimeout(() => notice.hidden = true, 4500);
 }
 
-async function api(path, data) {
-  const response = await fetch('/api/' + path, data === undefined ? {} : {
+async function api(path, data, etag) {
+  const headers = etag ? { 'If-None-Match': etag } : {};
+  const response = await fetch('/api/' + path, data === undefined ? { headers } : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data)
@@ -50,8 +51,9 @@ async function api(path, data) {
     setAuto(false);
     return;
   }
-  if (!response.ok) throw new Error((await response.json()).error);
-  return path === 'screen' ? response.blob() : response.json();
+  if (!response.ok && response.status !== 304) throw new Error((await response.json()).error);
+  if (path.startsWith('screen?') || path.startsWith('transcript?')) return response;
+  return response.json();
 }
 
 login.onsubmit = async event => {
@@ -265,10 +267,37 @@ function markdown(text) {
 
 let reading = false;
 let displayed = [];
+let transcriptTag;
+let stream;
+function closeStream() {
+  stream?.close();
+  stream = null;
+}
+
+function startStream() {
+  if (!reading || document.hidden || !login.hidden || !window.EventSource) return;
+  closeStream();
+  const source = new EventSource('/api/transcript/stream?app=' + conversationApp);
+  stream = source;
+  source.onmessage = event => {
+    if (source !== stream) return;
+    transcriptTag = null;
+    renderTranscript(JSON.parse(event.data));
+  };
+  source.onerror = () => {
+    if (source !== stream) return;
+    closeStream();
+    refresh();
+  };
+}
+
 function resetTranscript() {
+  closeStream();
+  transcriptTag = null;
   displayed = [];
   messages.replaceChildren();
   bottom.hidden = $('#activity').hidden = $('#empty').hidden = true;
+  startStream();
 }
 
 function setReading(on) {
@@ -288,7 +317,7 @@ function nearBottom() {
 reader.onscroll = () => bottom.hidden = nearBottom();
 bottom.onclick = () => reader.scrollTop = reader.scrollHeight;
 
-function renderTranscript({ title, messages: next, running }) {
+function renderTranscript({ title, messages: next, running, activity }) {
   const follow = nearBottom();
   if (title) $('#conversationTitle').textContent = title;
   const same = (a, b) => a.role === b.role && a.text === b.text;
@@ -314,6 +343,7 @@ function renderTranscript({ title, messages: next, running }) {
   displayed = next;
   $('#empty').hidden = next.length > 0 || running;
   $('#activity').hidden = !running;
+  $('#activity').textContent = activity || '思考 / 执行中…';
   if (follow) reader.scrollTop = reader.scrollHeight;
   bottom.hidden = nearBottom();
 }
@@ -334,28 +364,57 @@ $('#chat').onclick = () => {
 let busy = false;
 let pending = false;
 let timer;
-async function refresh() {
-  if (document.hidden || !login.hidden) return;
+let screenTag;
+let screenDelay = 1000;
+let quality = localStorage.getItem('quality') === 'fast' ? 'fast' : 'clear';
+const qualityButton = $('#quality');
+qualityButton.textContent = quality === 'fast' ? '流畅' : '清晰';
+qualityButton.onclick = () => {
+  quality = quality === 'fast' ? 'clear' : 'fast';
+  qualityButton.textContent = quality === 'fast' ? '流畅' : '清晰';
+  localStorage.setItem('quality', quality);
+  screenTag = null;
+  refresh();
+};
+
+async function refresh(manual = false) {
+  if (document.hidden || !login.hidden || (stream && !manual)) return;
   if (busy) {
     pending = true;
     return;
   }
+  clearTimeout(timer);
   busy = true;
   $('#refresh').classList.add('busy');
   try {
     if (reading) {
       const current = displayed;
-      const result = await api('transcript?app=' + conversationApp);
-      if (result && current === displayed && !document.hidden) renderTranscript(result);
+      const response = await api('transcript?app=' + conversationApp, undefined, transcriptTag);
+      if (!response || response.status === 304) return;
+      const result = await response.json();
+      if (current === displayed && !document.hidden) {
+        transcriptTag = response.headers.get('ETag');
+        renderTranscript(result);
+      }
       return;
     }
-    const blob = await api('screen');
-    if (!blob || reading || !login.hidden) return;
+    const requested = quality;
+    const response = await api('screen?quality=' + requested, undefined, screenTag);
+    if (!response || reading || requested !== quality) return;
+    if (response.status === 304) {
+      screenDelay = Math.min(2500, screenDelay + 500);
+      return;
+    }
+    screenDelay = 1000;
+    const blob = await response.blob();
+    if (reading || document.hidden || !login.hidden || requested !== quality) return;
     pad.hidden = false;
     const previous = screenImage.src;
+    screenTag = null;
     screenImage.src = URL.createObjectURL(blob);
     if (previous) URL.revokeObjectURL(previous);
     await screenImage.decode();
+    screenTag = response.headers.get('ETag');
     screenImage.hidden = false;
     draw();
     $('#stamp').textContent = new Date().toTimeString().slice(0, 8);
@@ -367,17 +426,15 @@ async function refresh() {
     if (pending && !pad.hidden) {
       pending = false;
       refresh();
-    }
+    } else updateTimer();
   }
 }
 
 let autoScreen = false;
 function updateTimer() {
-  clearInterval(timer);
-  if (!document.hidden && (reading || autoScreen)) {
-    timer = setInterval(() => {
-      if (!busy) refresh();
-    }, 2500);
+  clearTimeout(timer);
+  if (!busy && !document.hidden && login.hidden && !stream && (reading || autoScreen)) {
+    timer = setTimeout(refresh, reading ? 2500 : screenDelay);
   }
 }
 function setAuto(on) {
@@ -386,8 +443,13 @@ function setAuto(on) {
   updateTimer();
 }
 $('#auto').onclick = () => setAuto(!autoScreen);
-$('#refresh').onclick = () => refresh();
+$('#refresh').onclick = () => {
+  if (reading && !stream) startStream();
+  refresh(true);
+};
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden) closeStream();
+  else startStream();
   updateTimer();
   if (!document.hidden && login.hidden) refreshContext();
 });
@@ -416,7 +478,7 @@ async function control(path, data) {
         }
       }, 450);
     } else {
-      refreshTimer = setTimeout(refresh, 400);
+      refreshTimer = setTimeout(refresh, 250);
     }
     return true;
   } catch (error) {

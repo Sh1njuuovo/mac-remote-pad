@@ -44,10 +44,10 @@ When you supervise long-running AI agent tasks on a Mac from an iPhone over Tail
   - **Send** (`pbcopy` → `Cmd+V` via physical keycode `9` → `Enter`), **Paste Only**, **Enter**, and **Esc** buttons.
 - **Native Markdown Chat Reader (`Screen | Chat` Toggle)** *(Antigravity & Codex/ChatGPT)*:
   - Switch to **Chat** mode to read the active conversation as a clean, scrollable native mobile chat stream (Markdown headings, bold, lists, inline code, horizontally scrollable code blocks, copyable text) directly from Antigravity's local transcript or Codex's `state_5.sqlite` + rollout logs — zero zooming or panning.
-  - Polls only a few KB of JSON every `2.5s` (pauses in background), shows a live running indicator while the model is thinking/working, preserves your scroll position when reading earlier replies, and surfaces a **Jump to Bottom** button.
+  - Uses **Server-Sent Events (`/api/transcript/stream`)** backed by incremental byte-offset log parsing and short-TTL window caching for instant sub-second updates (with automatic polling fallback and zero background drain when hidden), displays live tool-execution status (e.g. reading files, editing code, running commands), preserves your scroll position when reading earlier replies, and surfaces a **Jump to Bottom** button.
 - **Fast Low-Bandwidth Screen Viewer**:
-  - Automatically downscales & compresses Retina screenshots with macOS native `sips` (default max edge `1440px`, JPEG quality `60`, shrinking `2.3–6.3 MB` Retina captures down to `~150–200 KB`) and decouples screen refreshes from app-list polling for snappy remote response over 4G/5G.
-  - Supports pinch-to-zoom, pan, compact `1x / 2x` toggle, **View-Only** anti-accidental-tap switch, tap-to-click with ripple feedback, optional `2.5s` auto-refresh, and directional `↑ / ↓` scrolling targeting your last tap location.
+  - Automatically downscales & compresses Retina screenshots with macOS native `sips` and offers a one-tap **Clear / Fast** quality toggle in the toolbar (`1440px` / quality `60` vs. `960px` / quality `45`, down to `~60 KB` per frame), served over **HTTP/1.1 Keep-Alive** with **Gzip** compression and **`ETag` / `304 Not Modified`** frame skipping.
+  - Supports pinch-to-zoom, pan, compact `1x / 2x` toggle, **View-Only** anti-accidental-tap switch, tap-to-click with ripple feedback, adaptive auto-refresh (`1s` while changing, backing off to `2.5s` when idle), and directional `↑ / ↓` scrolling targeting your last tap location.
 - **Private & Zero-Dependency**:
   - Zero `pip install`, zero Node/npm build steps, zero external CDNs.
   - Strictly allows only loopback (`127.0.0.0/8`, `::1`) and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) client IPs; protected by a persistent 6-digit `.pin` and `HttpOnly; SameSite=Strict` session cookie.
@@ -65,7 +65,7 @@ When you supervise long-running AI agent tasks on a Mac from an iPhone over Tail
 │       Mac Screen Snapshot          │  Pinch-to-zoom, pan, or tap-to-click
 │     (cursor & tap ripple shown)    │  (auto-refreshes after every action)
 │                                    │
-│        [↻] [Auto]  [ ↑ ] [ ↓ ]     │  Scroll follows your last tap position
+│       [↻] [Auto] [Clear] [↑] [↓]   │  Scroll follows your last tap position
 ├────────────────────────────────────┤
 │ [ Native iOS Input / Dictation   ] │  Auto-lifts cleanly above iOS keyboard
 │ [Paste] [Enter] [Esc]     [Send ↑] │  Auto-focuses AGY & Codex input box
@@ -149,7 +149,7 @@ mac-remote-pad/
 │   ├── styles.css       # Dark minimalist mobile UI + visualViewport compact keyboard mode
 │   └── app.js           # Pointer pinch/pan/tap math, API calls, auto-refresh, conversation drawer
 └── tests/
-    └── test_server.py   # 22 stdlib unittest cases covering auth, IP allowlist, sips compression, AX focus/switchers & transcripts
+    └── test_server.py   # 32 stdlib unittest cases covering HTTP/1.1, Gzip, ETag/304, SSE streams, incremental parsing, AX focus & switchers
 ```
 
 ---
